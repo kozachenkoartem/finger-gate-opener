@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- UART1 uses GPIO4 RX, GPIO5 TX, 57,600 baud, 8N1; GPIO3 is `TOUCH_OUT` with no internal pull.
+- UART1 uses GPIO4 RX, GPIO2 TX, 57,600 baud, 8N1; GPIO3 is `TOUCH_OUT` with no internal pull. GPIO2 is a strapping pin and has no added pull.
 - `r558s::Driver` is the sole UART owner; no web, relay, or Wi-Fi task accesses UART1.
 - Master and User can open the gate; no more than two active Masters are allowed.
 - A match during a 10-second gate cooldown never creates another or extended relay pulse.

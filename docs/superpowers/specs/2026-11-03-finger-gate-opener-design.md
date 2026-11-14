@@ -21,7 +21,7 @@ Finger Gate Opener is a local fingerprint-controlled gate relay for an ESP32-C3 
 ## Hardware And Existing Contract
 
 - ESP32-C3 SuperMini, 4 MB flash, ESP-IDF 5.5.3, C++17 and FreeRTOS.
-- R558S UART1: ESP GPIO4 RX from R558S TX, ESP GPIO5 TX to R558S RX, 57,600 baud, 8N1.
+- R558S UART1: ESP GPIO4 RX from R558S TX, ESP GPIO2 TX to R558S RX, 57,600 baud, 8N1. GPIO2 is a strapping pin; do not add pulls.
 - R558S `TOUCH_OUT`: GPIO3 input with both internal pulls disabled.
 - ESP32-C3 built-in LED: GPIO8.
 - GPIO10 is reserved for a future relay output and must remain unconfigured until the relay stage.
@@ -65,7 +65,7 @@ Finger Gate Opener is a local fingerprint-controlled gate relay for an ESP32-C3 
 
 - On first boot, the device starts an AP and its initial setup web interface. The published web credentials are `admin` / `admin`; the first successful login must change the password before any sensitive operation, including enrollment, role changes, relay commands, or Wi-Fi changes, is accepted.
 - The administrator account is separate from fingerprints. The first registered fingerprint is not made Master automatically; the administrator assigns that role explicitly.
-- Wi-Fi provisioning creates an AP named `FingerGate-XXXX`, where `XXXX` derives from the device MAC, at `192.168.1.1/24`. The default AP passphrase may be documented for developers. A persisted individual AP passphrase can be set by the administrator and is recommended for installation.
+- Wi-Fi provisioning creates an AP named `FingerGate-XXXX`, where `XXXX` derives from the device MAC, at `192.168.4.1/24`. The default AP passphrase may be documented for developers. A persisted individual AP passphrase can be set by the administrator and is recommended for installation.
 - After successful station configuration, the AP stops. A normal station disconnect never starts the AP; background reconnects must not affect local access. The authenticated administrator can start a protected network recovery flow that temporarily reopens provisioning without USB.
 - While in provisioning mode the device serves setup only at `192.168.1.1`. After initial setup, administration is available only through HTTPS. All administrative API requests require an authenticated session protected by secure, HttpOnly, SameSite cookies and CSRF validation for state-changing methods.
 - Authentication rate limits failed logins and creates audit records. Administrative sessions have an idle timeout and an absolute lifetime.

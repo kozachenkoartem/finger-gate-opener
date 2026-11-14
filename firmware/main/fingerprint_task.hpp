@@ -50,6 +50,6 @@ private:
     std::array<CommandReceipt, 8> receipts_{};
     size_t receipt_index_ = 0;
     GateActuator gate_;
-    r558s::Driver driver_{UART_NUM_1, 5, 4, 57600};
+    r558s::Driver driver_{UART_NUM_1, 2, 4, 57600};
 };
 }
