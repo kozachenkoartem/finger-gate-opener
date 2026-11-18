@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 
 #include "fingerprint_task.hpp"
+#include "gate_actuator.hpp"
 #include "audit_events.hpp"
 #include "audit_store.hpp"
 #include "provisioning.hpp"
@@ -108,6 +109,8 @@ extern "C" void app_main()
     ESP_LOGI(kLogTag, "Free heap: %lu bytes", static_cast<unsigned long>(esp_get_free_heap_size()));
 
     configure_touch_out();
+    if (fg::GateActuator::establish_safe_outputs() != ESP_OK)
+        ESP_LOGE(kLogTag, "Cannot establish safe gate outputs before service initialization");
     static fg::NvsKeyValueStore storage;
     if (storage.initialize() != fg::StoreResult::Ok) {
         ESP_LOGE(kLogTag, "NVS initialization failed; provisioning is disabled");

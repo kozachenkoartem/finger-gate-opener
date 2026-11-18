@@ -61,6 +61,13 @@ target_include_directories(indicator_test PRIVATE ../main)
 
 add_test(NAME indicator_test COMMAND indicator_test)
 
+add_executable(gate_pulse_model_test
+    gate_pulse_model_test.cpp
+    ../main/gate_pulse_model.cpp)
+target_compile_features(gate_pulse_model_test PRIVATE cxx_std_17)
+target_include_directories(gate_pulse_model_test PRIVATE ../main)
+add_test(NAME gate_pulse_model_test COMMAND gate_pulse_model_test)
+
 set(ESP_IDF_SOURCE_PATH "$ENV{IDF_PATH}" CACHE PATH "ESP-IDF source for the production JSON parser")
 if(NOT EXISTS "${ESP_IDF_SOURCE_PATH}/components/json/cJSON/cJSON.c")
     message(FATAL_ERROR "Set ESP_IDF_SOURCE_PATH or activate ESP-IDF before configuring host tests")

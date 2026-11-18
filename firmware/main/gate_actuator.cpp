@@ -12,21 +12,48 @@
 namespace fg {
 namespace {
 constexpr gpio_num_t kGateLed = GPIO_NUM_8;
-constexpr uint32_t kInactiveLevel = 1;
-constexpr uint32_t kActiveLevel = 0;
+constexpr gpio_num_t kGateRelay = GPIO_NUM_10;
+constexpr uint32_t kLedInactiveLevel = 1;
+constexpr uint32_t kLedActiveLevel = 0;
+constexpr uint32_t kRelayInactiveLevel = 0;
+constexpr uint32_t kRelayActiveLevel = 1;
 constexpr uint32_t kTimerHz = 1000000;
 constexpr uint64_t kPulseTicks = 1000000;
 constexpr char kLogTag[] = "gate_led";
+
+esp_err_t set_inactive_levels()
+{
+    const esp_err_t led = gpio_set_level(kGateLed, kLedInactiveLevel);
+    const esp_err_t relay = gpio_set_level(kGateRelay, kRelayInactiveLevel);
+    return led != ESP_OK ? led : relay;
+}
+
+esp_err_t set_active_levels()
+{
+    const esp_err_t led = gpio_set_level(kGateLed, kLedActiveLevel);
+    const esp_err_t relay = gpio_set_level(kGateRelay, kRelayActiveLevel);
+    return led != ESP_OK ? led : relay;
+}
+}
+
+esp_err_t GateActuator::establish_safe_outputs()
+{
+    // Неактивные уровни задаются до перевода выводов в режим выхода.
+    const esp_err_t levels = set_inactive_levels();
+    gpio_config_t gpio = {};
+    gpio.pin_bit_mask = (1ULL << kGateLed) | (1ULL << kGateRelay);
+    gpio.mode = GPIO_MODE_OUTPUT;
+    const esp_err_t configuration = gpio_config(&gpio);
+    if (levels != ESP_OK || configuration != ESP_OK) {
+        set_inactive_levels();
+        return levels != ESP_OK ? levels : configuration;
+    }
+    return ESP_OK;
 }
 
 esp_err_t GateActuator::initialize()
 {
-    // Сначала задаём неактивный уровень, затем включаем выход. GPIO10 не трогаем.
-    ESP_RETURN_ON_ERROR(gpio_set_level(kGateLed, kInactiveLevel), kLogTag, "inactive level failed");
-    gpio_config_t gpio = {};
-    gpio.pin_bit_mask = 1ULL << kGateLed;
-    gpio.mode = GPIO_MODE_OUTPUT;
-    ESP_RETURN_ON_ERROR(gpio_config(&gpio), kLogTag, "GPIO8 initialization failed");
+    ESP_RETURN_ON_ERROR(establish_safe_outputs(), kLogTag, "safe output initialization failed");
     gptimer_config_t config = {};
     config.clk_src = GPTIMER_CLK_SRC_DEFAULT;
     config.direction = GPTIMER_COUNT_UP;
@@ -45,7 +72,8 @@ bool IRAM_ATTR GateActuator::alarm(gptimer_handle_t, const gptimer_alarm_event_d
 {
     auto* gate = static_cast<GateActuator*>(context);
     portENTER_CRITICAL_ISR(&gate->pulse_mux_);
-    gpio_set_level(kGateLed, kInactiveLevel);
+    gpio_set_level(kGateLed, kLedInactiveLevel);
+    gpio_set_level(kGateRelay, kRelayInactiveLevel);
     gate->active_ = false;
     portEXIT_CRITICAL_ISR(&gate->pulse_mux_);
     return false;
@@ -64,15 +92,20 @@ PulseResult GateActuator::pulse()
     alarm_config.alarm_count = count + kPulseTicks;
     if (result == ESP_OK) result = gptimer_set_alarm_action(timer_, &alarm_config);
     if (result != ESP_OK) {
-        gpio_set_level(kGateLed, kInactiveLevel);
+        set_inactive_levels();
         active_ = false;
         portEXIT_CRITICAL(&pulse_mux_);
         return {};
     }
     const uint64_t started_ms = esp_timer_get_time() / 1000;
-    gpio_set_level(kGateLed, kActiveLevel);
+    if (set_active_levels() != ESP_OK) {
+        set_inactive_levels();
+        active_ = false;
+        portEXIT_CRITICAL(&pulse_mux_);
+        return {};
+    }
     portEXIT_CRITICAL(&pulse_mux_);
-    ESP_LOGI(kLogTag, "Access pulse: GPIO8 active for 1000 ms");
+    ESP_LOGI(kLogTag, "Access pulse: GPIO8 LED and GPIO10 relay active for 1000 ms");
     return {true, started_ms};
 }
 }

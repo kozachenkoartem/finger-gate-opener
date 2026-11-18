@@ -7,6 +7,7 @@
 namespace fg {
 class GateActuator final : public FingerprintGate {
 public:
+    static esp_err_t establish_safe_outputs();
     esp_err_t initialize();
     PulseResult pulse() override;
 
