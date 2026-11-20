@@ -8,11 +8,14 @@
 
 #include "fingerprint_task.hpp"
 #include "gate_actuator.hpp"
+#include "door_sensor.hpp"
+#include "config_store.hpp"
 #include "audit_events.hpp"
 #include "audit_store.hpp"
 #include "provisioning.hpp"
 #include "nvs_storage.hpp"
 #include "http_server.hpp"
+#include "time_service.hpp"
 
 namespace {
 
@@ -118,9 +121,13 @@ extern "C" void app_main()
     }
     static fg::EspAuditStorage audit_storage;
     static fg::AuditStore audit_store(audit_storage);
-    static fg::AuditPublisher audit(audit_store);
+    static fg::TimeService time_service;
+    static fg::AuditPublisher audit(audit_store, 16, &time_service);
     if (audit_store.initialize() != fg::AuditResult::Ok)
         ESP_LOGE(kLogTag, "Audit storage unavailable; local fingerprint access remains enabled");
+    static fg::ConfigStore config(storage);
+    static fg::DoorSensor door_sensor(audit, config);
+    door_sensor.start();
     static fg::HubCommandLedger hub_ledger(storage);
     static fg::HubAuth hub_auth(storage);
     hub_ledger.initialize();
@@ -129,8 +136,9 @@ extern "C" void app_main()
     fingerprint_task.start();
     static fg::Provisioning provisioning(storage, fingerprint_task);
     const esp_err_t network_result = provisioning.start();
+    if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {
-        static fg::AdminServer admin(storage, provisioning, fingerprint_task, audit, hub_auth, hub_ledger);
+        static fg::AdminServer admin(storage, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
         admin.start();
     } else {
         ESP_LOGE(kLogTag, "Networking unavailable: %s", esp_err_to_name(network_result));

@@ -1,5 +1,7 @@
 # Final Provisioning Implementation Plan
 
+> Historical plan. It predates the completed relay and door-sensor wiring.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Deliver and physically verify a complete local Wi-Fi provisioning flow with unambiguous R558S indication, browser-visible connection status, persistent credentials, and mDNS discovery.

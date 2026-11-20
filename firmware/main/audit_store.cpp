@@ -16,6 +16,11 @@ constexpr uint32_t kRecordMagic = 0x46474152;
 constexpr uint16_t kFormatVersion = 1;
 constexpr size_t kMetadataCrcOffset = 32;
 constexpr size_t kRecordCrcOffset = AuditStore::kRecordSize - sizeof(uint32_t);
+constexpr uint32_t kTimestampExtensionMagic = 0x46544754;
+constexpr uint16_t kTimestampExtensionVersion = 1;
+constexpr size_t kTimestampExtensionVersionOffset = AuditStore::kTimestampExtensionOffset + sizeof(uint32_t);
+constexpr size_t kTimestampExtensionValidityOffset = kTimestampExtensionVersionOffset + sizeof(uint16_t);
+constexpr size_t kTimestampExtensionValueOffset = AuditStore::kTimestampExtensionOffset + 8;
 constexpr uint64_t kSequenceReservation = 64;
 std::mutex g_lock;
 
@@ -214,6 +219,10 @@ AuditResult AuditStore::load_records(std::vector<StoredRecord>* records) const
         record.id.epoch = get<uint32_t>(bytes.data(), 12);
         record.id.sequence = get<uint64_t>(bytes.data(), 16);
         record.elapsed_ms = get<uint64_t>(bytes.data(), 24);
+        if (get<uint32_t>(bytes.data(), kTimestampExtensionOffset) == kTimestampExtensionMagic &&
+            get<uint16_t>(bytes.data(), kTimestampExtensionVersionOffset) == kTimestampExtensionVersion &&
+            bytes[kTimestampExtensionValidityOffset] == 1)
+            record.timestamp_ms = static_cast<int64_t>(get<uint64_t>(bytes.data(), kTimestampExtensionValueOffset));
         std::memcpy(record.name.data(), bytes.data() + 32, record.name.size());
         std::memcpy(record.request_id.data(), bytes.data() + 96, record.request_id.size());
         if (record.id.epoch == epoch_ && record.id.sequence != 0) records->push_back({record, offset});
@@ -243,6 +252,12 @@ AuditResult AuditStore::write_record(size_t offset, const AuditRecord& record)
     put<uint64_t>(bytes.data(), 24, record.elapsed_ms);
     std::memcpy(bytes.data() + 32, record.name.data(), record.name.size());
     std::memcpy(bytes.data() + 96, record.request_id.data(), record.request_id.size());
+    if (record.timestamp_ms) {
+        put<uint32_t>(bytes.data(), kTimestampExtensionOffset, kTimestampExtensionMagic);
+        put<uint16_t>(bytes.data(), kTimestampExtensionVersionOffset, kTimestampExtensionVersion);
+        bytes[kTimestampExtensionValidityOffset] = 1;
+        put<uint64_t>(bytes.data(), kTimestampExtensionValueOffset, static_cast<uint64_t>(*record.timestamp_ms));
+    }
     put<uint32_t>(bytes.data(), kRecordCrcOffset, crc32(bytes.data(), kRecordCrcOffset));
     return storage_.write(offset, bytes.data(), bytes.size());
 }

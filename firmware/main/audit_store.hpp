@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #ifdef ESP_PLATFORM
@@ -12,9 +13,9 @@
 namespace fg {
 
 enum class AuditResult { Ok, Invalid, Corrupt, Unavailable };
-enum class AuditType : uint8_t { Access, Enrollment, User, Authentication, Network, Gate, System };
-enum class AuditResultCode : uint8_t { Granted, Rejected, Accepted, Failed, Cleared };
-enum class AuditSource : uint8_t { Fingerprint, Admin, Hub, Device };
+enum class AuditType : uint8_t { Access, Enrollment, User, Authentication, Network, Gate, System, Door };
+enum class AuditResultCode : uint8_t { Granted, Rejected, Accepted, Failed, Cleared, Opened, Closed };
+enum class AuditSource : uint8_t { Fingerprint, Admin, Hub, Device, DoorSensor };
 
 struct AuditCursor {
     uint32_t epoch = 0;
@@ -27,6 +28,7 @@ struct AuditRecord {
     AuditSource source = AuditSource::Fingerprint;
     uint16_t slot = 0;
     uint64_t elapsed_ms = 0;
+    std::optional<int64_t> timestamp_ms;
     AuditCursor id;
     std::array<char, 64> name{};
     std::array<char, 64> request_id{};
@@ -78,6 +80,7 @@ public:
     static constexpr size_t kRecordCapacity = 512;
     static constexpr size_t kDataOffset = 2 * kSectorSize;
     static constexpr size_t kPartitionSize = 67 * kSectorSize;
+    static constexpr size_t kTimestampExtensionOffset = 160;
 
     explicit AuditStore(AuditStorage& storage) : storage_(storage) {}
 

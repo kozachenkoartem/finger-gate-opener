@@ -1,6 +1,7 @@
 #include "audit_store.hpp"
 
 #include <cstdlib>
+#include <array>
 #include <iostream>
 
 namespace {
@@ -29,6 +30,113 @@ void test_empty_store_accepts_first_event()
     fg::AuditPage page;
     require(audit.read_after({}, 1, &page) == fg::AuditResult::Ok, "first page reads");
     require(page.events.size() == 1 && page.events.front().slot == 7, "stored event is returned");
+}
+
+uint32_t crc32(const uint8_t* data, size_t size)
+{
+    uint32_t crc = 0xffffffffU;
+    for (size_t index = 0; index < size; ++index) {
+        crc ^= data[index];
+        for (unsigned bit = 0; bit < 8; ++bit) crc = (crc >> 1U) ^ (0xedb88320U & static_cast<uint32_t>(-(crc & 1U)));
+    }
+    return ~crc;
+}
+
+template <typename T>
+void put(std::array<uint8_t, fg::AuditStore::kRecordSize>* bytes, size_t offset, T value)
+{
+    for (size_t index = 0; index < sizeof(T); ++index) (*bytes)[offset + index] = static_cast<uint8_t>(value >> (index * 8U));
+}
+
+std::array<uint8_t, fg::AuditStore::kRecordSize> legacy_record(uint64_t elapsed)
+{
+    std::array<uint8_t, fg::AuditStore::kRecordSize> bytes{};
+    bytes.fill(0xff);
+    put<uint32_t>(&bytes, 0, 0x46474152);
+    put<uint16_t>(&bytes, 4, 1);
+    bytes[6] = static_cast<uint8_t>(fg::AuditType::Access);
+    bytes[7] = static_cast<uint8_t>(fg::AuditResultCode::Granted);
+    bytes[8] = static_cast<uint8_t>(fg::AuditSource::Fingerprint);
+    put<uint32_t>(&bytes, 12, 1);
+    put<uint64_t>(&bytes, 16, 1);
+    put<uint64_t>(&bytes, 24, elapsed);
+    put<uint32_t>(&bytes, fg::AuditStore::kRecordSize - sizeof(uint32_t), crc32(bytes.data(), fg::AuditStore::kRecordSize - sizeof(uint32_t)));
+    return bytes;
+}
+
+void test_legacy_and_unrecognized_timestamp_extensions_remain_unknown()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "store initializes before legacy fixture");
+    auto bytes = legacy_record(42);
+    require(storage.write(fg::AuditStore::kDataOffset, bytes.data(), bytes.size()) == fg::AuditResult::Ok, "legacy fixture writes");
+    fg::AuditPage page;
+    require(audit.read_after({}, 1, &page) == fg::AuditResult::Ok && page.events.size() == 1, "legacy fixture reads");
+    require(page.events.front().elapsed_ms == 42 && !page.events.front().timestamp_ms, "legacy record retains elapsed time and unknown UTC");
+
+    bytes = legacy_record(43);
+    bytes[160] = 0x00;
+    put<uint32_t>(&bytes, fg::AuditStore::kRecordSize - sizeof(uint32_t), crc32(bytes.data(), fg::AuditStore::kRecordSize - sizeof(uint32_t)));
+    fg::MemoryAuditStorage unknown_storage;
+    fg::AuditStore unknown(unknown_storage);
+    require(unknown.initialize() == fg::AuditResult::Ok, "store initializes before unknown extension fixture");
+    require(unknown_storage.write(fg::AuditStore::kDataOffset, bytes.data(), bytes.size()) == fg::AuditResult::Ok, "unknown extension fixture writes");
+    require(unknown.read_after({}, 1, &page) == fg::AuditResult::Ok && !page.events.front().timestamp_ms,
+            "unrecognized extension with valid CRC remains unknown");
+}
+
+void test_timestamp_extension_survives_reboot_rotation_and_crc_recovery()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "store initializes before timestamp extension test");
+    for (uint64_t value = 1; value <= 513; ++value) {
+        fg::AuditRecord event{};
+        event.elapsed_ms = value;
+        event.timestamp_ms = 1700000000000 + static_cast<int64_t>(value);
+        require(audit.append(event) == fg::AuditResult::Ok, "timestamped event commits through rotation");
+    }
+    fg::AuditStore rebooted(storage);
+    require(rebooted.initialize() == fg::AuditResult::Ok, "timestamped rotation reboots");
+    fg::AuditPage page;
+    require(rebooted.read_after({}, 512, &page) == fg::AuditResult::Ok && page.events.size() == 512, "timestamped rotation history reads");
+    require(page.events.front().elapsed_ms == 2 && page.events.front().timestamp_ms &&
+                *page.events.front().timestamp_ms == 1700000000002,
+            "rotation preserves event occurrence UTC");
+    size_t live_record_offset = fg::AuditStore::kPartitionSize;
+    std::array<uint8_t, 4> magic{};
+    for (size_t offset = fg::AuditStore::kDataOffset; offset < fg::AuditStore::kPartitionSize; offset += fg::AuditStore::kRecordSize) {
+        require(storage.read(offset, magic.data(), magic.size()) == fg::AuditResult::Ok, "scan timestamped records");
+        if (magic == std::array<uint8_t, 4>{0x52, 0x41, 0x47, 0x46}) {
+            live_record_offset = offset;
+            break;
+        }
+    }
+    require(live_record_offset != fg::AuditStore::kPartitionSize, "timestamped rotation has a live record to corrupt");
+    storage.corrupt_byte(live_record_offset + fg::AuditStore::kRecordSize - 1);
+    fg::AuditStore recovered(storage);
+    require(recovered.initialize() == fg::AuditResult::Ok, "CRC-invalid extension record recovers as invalid record");
+    require(recovered.read_after({}, 512, &page) == fg::AuditResult::Ok && page.events.size() == 511,
+            "CRC protects timestamp extension with the complete record");
+}
+
+void test_clear_discards_timestamp_extension_without_changing_record_layout()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "store initializes before timestamped clear");
+    fg::AuditRecord before{};
+    before.timestamp_ms = 1700000000000;
+    require(audit.append(before) == fg::AuditResult::Ok, "timestamped event commits before clear");
+    require(audit.clear() == fg::AuditResult::Ok, "clear succeeds with timestamp extension records");
+    fg::AuditRecord after{};
+    after.timestamp_ms = 1700000000001;
+    require(audit.append(after) == fg::AuditResult::Ok, "timestamped event commits after clear");
+    fg::AuditPage page;
+    require(audit.read_after({}, 1, &page) == fg::AuditResult::Ok && page.events.size() == 1 &&
+                page.events.front().timestamp_ms && *page.events.front().timestamp_ms == 1700000000001,
+            "clear retains only the new timestamped record");
 }
 
 void test_rotation_preserves_latest_512_events()
@@ -275,6 +383,9 @@ void test_interrupted_clear_completes_on_reboot_in_a_new_epoch()
 int main()
 {
     test_empty_store_accepts_first_event();
+    test_legacy_and_unrecognized_timestamp_extensions_remain_unknown();
+    test_timestamp_extension_survives_reboot_rotation_and_crc_recovery();
+    test_clear_discards_timestamp_extension_without_changing_record_layout();
     test_rotation_preserves_latest_512_events();
     test_reboot_preserves_committed_events();
     test_clear_invalidates_old_cursor();

@@ -1,20 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1150" height="790" viewBox="0 0 1150 790">
-  <rect width="1150" height="790" fill="#f8fafc"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1150" height="1070" viewBox="0 0 1150 1070">
+  <rect width="1150" height="1070" fill="#f8fafc"/>
   <g font-family="DejaVu Sans, Arial, sans-serif">
     <rect x="28" y="22" width="1094" height="92" rx="16" fill="#173d68"/>
     <text x="575" y="62" font-size="32" fill="white" font-weight="700" text-anchor="middle">R558S - ESP32-C3 SuperMini</text>
-    <text x="575" y="94" font-size="18" fill="#dbeafe" text-anchor="middle">UART and TOUCH_OUT wiring</text>
-    <rect x="55" y="155" width="390" height="500" rx="16" fill="#e8eef5"/>
+    <text x="575" y="94" font-size="18" fill="#dbeafe" text-anchor="middle">R558S UART, relay control, and optional dry contact</text>
+    <rect x="55" y="155" width="390" height="670" rx="16" fill="#e8eef5"/>
     <text x="250" y="200" font-size="25" fill="#172334" font-weight="700" text-anchor="middle">ESP32-C3 SuperMini</text>
-    <rect x="130" y="235" width="240" height="355" rx="12" fill="#171e2c" stroke="#64748b" stroke-width="3"/>
+    <rect x="130" y="235" width="240" height="525" rx="12" fill="#171e2c" stroke="#64748b" stroke-width="3"/>
     <text x="250" y="275" font-size="20" fill="white" text-anchor="middle">Board pins</text>
     <g font-size="23" font-weight="700">
       <text x="165" y="335" fill="#f8fafc">3V3</text><text x="165" y="395" fill="#f8fafc">GND</text>
       <text x="165" y="455" fill="#fde047">GPIO4</text><text x="165" y="515" fill="#f8fafc">GPIO2</text>
-      <text x="165" y="575" fill="#60a5fa">GPIO3</text>
+      <text x="165" y="575" fill="#60a5fa">GPIO3</text><text x="165" y="625" fill="#c4b5fd">GPIO5</text><text x="165" y="675" fill="#86efac">GPIO8</text><text x="165" y="725" fill="#fb7185">GPIO10</text>
     </g>
     <g fill="#f7c948" stroke="#9a6c15" stroke-width="2">
-      <circle cx="350" cy="328" r="11"/><circle cx="350" cy="388" r="11"/><circle cx="350" cy="448" r="11"/><circle cx="350" cy="508" r="11"/><circle cx="350" cy="568" r="11"/>
+      <circle cx="350" cy="328" r="11"/><circle cx="350" cy="388" r="11"/><circle cx="350" cy="448" r="11"/><circle cx="350" cy="508" r="11"/><circle cx="350" cy="568" r="11"/><circle cx="350" cy="618" r="11"/><circle cx="350" cy="668" r="11"/><circle cx="350" cy="718" r="11"/>
     </g>
     <rect x="710" y="155" width="385" height="500" rx="16" fill="#e8eef5"/>
     <text x="902" y="200" font-size="25" fill="#172334" font-weight="700" text-anchor="middle">R558S fingerprint sensor</text>
@@ -30,9 +30,19 @@
       <path d="M350 328H795" stroke="#22c55e"/><path d="M350 388H795" stroke="#ef4444"/>
       <path d="M350 448H795" stroke="#eab308"/><path d="M350 508H795" stroke="#111827"/>
       <path d="M350 568H795" stroke="#2563eb"/>
+      <path d="M350 618H535V866" stroke="#8b5cf6"/>
+      <path d="M350 718H855V866" stroke="#f43f5e"/>
     </g>
-    <rect x="90" y="690" width="970" height="65" rx="12" fill="#fff7ed" stroke="#ea580c" stroke-width="2"/>
-    <text x="575" y="720" font-size="20" fill="#9a3412" font-weight="700" text-anchor="middle">UART is crossed: R558S TX to GPIO4, R558S RX to GPIO2.</text>
-    <text x="575" y="745" font-size="17" fill="#9a3412" text-anchor="middle">GPIO2 is a strapping pin: do not add external pull resistors. Do not apply 5V to R558S.</text>
+    <rect x="415" y="840" width="240" height="130" rx="12" fill="#ede9fe" stroke="#7c3aed" stroke-width="3"/>
+    <text x="535" y="880" font-size="22" fill="#4c1d95" font-weight="700" text-anchor="middle">Optional door contact</text>
+    <text x="535" y="910" font-size="18" fill="#4c1d95" text-anchor="middle">dry contact only: GPIO5 to GND</text>
+    <text x="535" y="938" font-size="16" fill="#4c1d95" text-anchor="middle">NC/NO selected in HTTPS</text>
+    <rect x="680" y="840" width="350" height="130" rx="12" fill="#ffe4e6" stroke="#e11d48" stroke-width="3"/>
+    <text x="855" y="880" font-size="22" fill="#9f1239" font-weight="700" text-anchor="middle">H-trigger relay module</text>
+    <text x="855" y="910" font-size="18" fill="#9f1239" text-anchor="middle">GPIO10 to IN; 3V3 and GND control</text>
+    <text x="855" y="938" font-size="16" fill="#9f1239" text-anchor="middle">COM/NO are isolated gate-button contacts</text>
+    <rect x="90" y="995" width="970" height="50" rx="12" fill="#fff7ed" stroke="#ea580c" stroke-width="2"/>
+    <text x="575" y="1018" font-size="17" fill="#9a3412" font-weight="700" text-anchor="middle">GPIO10 state is not guaranteed before firmware starts: leave COM/NO disconnected until power-on/reset testing passes.</text>
+    <text x="575" y="1037" font-size="15" fill="#9a3412" text-anchor="middle">UART is crossed: R558S TX to GPIO4, R558S RX to GPIO2. GPIO2 is a strapping pin; do not add external pull resistors or apply 5V to R558S.</text>
   </g>
 </svg>

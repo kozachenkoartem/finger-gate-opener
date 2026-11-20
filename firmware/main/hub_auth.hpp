@@ -50,7 +50,7 @@ public:
 
     HubAuthResult create_or_rotate(std::string* token);
     HubAuthResult revoke();
-    HubAuthResult authorize_bearer(std::string_view header, uint64_t now_ms = 0);
+    HubAuthResult authorize_bearer(std::string_view header, uint64_t now_ms = 0, uint32_t* generation = nullptr);
     HubLedgerResult begin_execution(std::string_view request_id);
     uint32_t generation() const;
     void attach_ledger(HubCommandLedger& ledger) { ledger_ = &ledger; }

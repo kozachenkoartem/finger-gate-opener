@@ -1,6 +1,7 @@
 #pragma once
 
 #include "provisioning_state.hpp"
+#include "door_sensor.hpp"
 #include "user_store.hpp"
 
 namespace fg {
@@ -17,6 +18,8 @@ public:
     StoreResult load_wifi(WifiCredentials* credentials) const;
     StoreResult save_ap_password(const std::string& password);
     StoreResult load_ap_password(std::string* password, bool* custom) const;
+    StoreResult save_door_sensor(const DoorSensorConfig& config);
+    StoreResult load_door_sensor(DoorSensorConfig* config) const;
 
 private:
     KeyValueStore& storage_;

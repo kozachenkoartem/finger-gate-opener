@@ -1,5 +1,8 @@
 # Finger Gate Audit And Hub API Design
 
+> Historical design record. Later completion work extends its event and time
+> contract.
+
 ## Intent
 
 Finger Gate records security-relevant local activity in persistent flash storage

@@ -1,10 +1,13 @@
 #include "http_server.hpp"
 #include "api_router.hpp"
+#include "audit_event_format.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include <atomic>
+#include <functional>
 #include <map>
+#include <memory>
+#include <new>
 #include <string>
 #include "esp_check.h"
 #include "esp_https_server.h"
@@ -32,10 +35,21 @@ const char* hub_command_state_name(HubCommandState state)
 constexpr char kLogTag[] = "admin_https";
 constexpr size_t kMaxHeader = 1024;
 constexpr uint32_t kServerStartupStack = 12288;
+constexpr TickType_t kSseSenderWakePeriod = pdMS_TO_TICKS(1000);
+constexpr uint16_t kSsePort = 8443;
+constexpr uint16_t kAdminControlPort = 32768;
+constexpr uint16_t kSseControlPort = 32769;
 extern const unsigned char kPageStart[] asm("_binary_index_html_start");
 extern const unsigned char kPageEnd[] asm("_binary_index_html_end");
 
 uint64_t now_ms() { return esp_timer_get_time() / 1000; }
+
+std::string device_status_json(Provisioning& provisioning, const DoorSensor& door_sensor, const TimeService& time_service)
+{
+    std::string status = provisioning.status_json();
+    if (!status.empty() && status.back() == '}') status.pop_back();
+    return status + ",\"door\":" + door_sensor.status_json() + ",\"time\":" + time_service.status_json() + "}";
+}
 
 std::string header(httpd_req_t* request, const char* name)
 {
@@ -49,13 +63,7 @@ std::string header(httpd_req_t* request, const char* name)
 
 std::string audit_event_json(const AuditRecord& event)
 {
-    const std::string name(event.name.data(), std::find(event.name.begin(), event.name.end(), '\0'));
-    const std::string request_id(event.request_id.data(), std::find(event.request_id.begin(), event.request_id.end(), '\0'));
-    return "{\"id\":" + json_quote(std::to_string(event.id.epoch) + ":" + std::to_string(event.id.sequence)) +
-        ",\"type\":" + std::to_string(static_cast<unsigned>(event.type)) + ",\"result\":" +
-        std::to_string(static_cast<unsigned>(event.result)) + ",\"source\":" +
-        std::to_string(static_cast<unsigned>(event.source)) + ",\"slot\":" + std::to_string(event.slot) +
-        ",\"name\":" + json_quote(name) + ",\"request_id\":" + json_quote(request_id) + "}";
+    return audit_event_rest_json(event);
 }
 
 esp_err_t json_response(httpd_req_t* request, const char* status, const std::string& body)
@@ -94,79 +102,29 @@ std::string session_json(const Session& session)
 
 }
 
-class AdminServer::SseSession {
+struct SseWakeTarget {
+    explicit SseWakeTarget(uint32_t value) : generation(value) {}
+
+    void wake() const
+    {
+        if (const TaskHandle_t task = handler.load()) xTaskNotifyGive(task);
+    }
+
+    const uint32_t generation;
+    std::atomic<TaskHandle_t> handler{nullptr};
+};
+
+class HttpSseTransport final : public SseTransport {
 public:
-    SseSession(AdminServer& owner, httpd_req_t* request, uint32_t generation)
-        : owner_(owner), request_(request), socket_(httpd_req_to_sockfd(request)), generation_(generation), stream_(owner.audit_, 8) {
-        stream_.set_ready_callback([this] { schedule(); });
-    }
+    explicit HttpSseTransport(httpd_req_t* request) : request_(request) {}
 
-    EventStreamResult start(AuditCursor cursor)
+    bool send(const std::string& frame) override
     {
-        const EventStreamResult result = stream_.open(cursor, generation_, &replay_);
-        if (result == EventStreamResult::Ok) schedule();
-        return result;
-    }
-
-    bool closed() const { return completed_.load(); }
-
-    void close()
-    {
-        stream_.close();
-        schedule();
+        return httpd_resp_send_chunk(request_, frame.data(), frame.size()) == ESP_OK;
     }
 
 private:
-    static void worker(void* context)
-    {
-        auto* session = static_cast<SseSession*>(context);
-        session->queued_.store(false);
-        if (session->owner_.hub_auth_.generation() != session->generation_ || session->stream_.closed()) {
-            session->finish();
-            return;
-        }
-        std::string frame;
-        AuditRecord record;
-        if (session->replay_index_ < session->replay_.events.size()) frame = AuditEventStream::sse_frame(session->replay_.events[session->replay_index_++]);
-        else if (session->stream_.take_next(session->generation_, &record)) frame = AuditEventStream::sse_frame(record);
-        else return;
-        if (httpd_resp_send_chunk(session->request_, frame.data(), frame.size()) != ESP_OK) {
-            session->stream_.close();
-            session->finish();
-            return;
-        }
-        session->schedule();
-    }
-
-    void schedule()
-    {
-        bool expected = false;
-        if (!queued_.compare_exchange_strong(expected, true)) return;
-        if (httpd_queue_work(owner_.server_, worker, this) != ESP_OK) {
-            queued_.store(false);
-            stream_.close();
-            finish();
-        }
-    }
-
-    void finish()
-    {
-        if (completed_.exchange(true)) return;
-        stream_.close();
-        httpd_resp_send_chunk(request_, nullptr, 0);
-        httpd_req_async_handler_complete(request_);
-        httpd_sess_trigger_close(owner_.server_, socket_);
-    }
-
-    AdminServer& owner_;
     httpd_req_t* request_;
-    int socket_;
-    uint32_t generation_;
-    AuditEventStream stream_;
-    AuditPage replay_;
-    size_t replay_index_ = 0;
-    std::atomic<bool> queued_{false};
-    std::atomic<bool> completed_{false};
 };
 
 void AdminServer::publish(AuditType type, AuditResultCode result, AuditSource source)
@@ -196,9 +154,11 @@ void AdminServer::task_entry(void* context)
 esp_err_t AdminServer::initialize()
 {
     if (auth_.initialize() != AuthResult::Ok || !identity_.initialize(storage_, provisioning_.hostname())) return ESP_FAIL;
+    stopping_.store(false);
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
+    config.httpd.ctrl_port = kAdminControlPort;
     config.httpd.max_uri_handlers = 25;
-    config.httpd.max_open_sockets = 4;
+    config.httpd.max_open_sockets = 2;
     config.httpd.send_wait_timeout = 1;
     config.httpd.max_resp_headers = 12;
     config.httpd.stack_size = 12288;
@@ -214,19 +174,46 @@ esp_err_t AdminServer::initialize()
                             {"/api/wifi", HTTP_POST}, {"/api/acknowledge", HTTP_POST},
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
                             {"/api/enrollment/cancel", HTTP_POST}, {"/api/users/rename", HTTP_POST},
-                            {"/api/users/role", HTTP_POST}, {"/api/users/delete", HTTP_POST},
-                             {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST}}) {
+                             {"/api/users/role", HTTP_POST}, {"/api/users/delete", HTTP_POST},
+                              {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST},
+                              {"/api/door-sensor", HTTP_POST}}) {
         const httpd_uri_t uri = {.uri = route.uri, .method = route.method, .handler = handler, .user_ctx = this};
         const esp_err_t result = httpd_register_uri_handler(server_, &uri);
         if (result != ESP_OK) { httpd_ssl_stop(server_); server_ = nullptr; return result; }
     }
     for (const Route route : {Route{"/api/hub/token", HTTP_POST}, Route{"/api/hub/token", HTTP_DELETE},
-                              Route{"/api/audit", HTTP_GET}, Route{"/api/audit/clear", HTTP_POST},
-                              Route{"/api/v1/status", HTTP_GET}, Route{"/api/v1/events", HTTP_GET}, Route{"/api/v1/events/stream", HTTP_GET},
-                              Route{"/api/v1/gate/open", HTTP_POST}}) {
+                               Route{"/api/audit", HTTP_GET}, Route{"/api/audit/clear", HTTP_POST},
+                               Route{"/api/v1/status", HTTP_GET}, Route{"/api/v1/events", HTTP_GET},
+                               Route{"/api/v1/gate/open", HTTP_POST}}) {
         const httpd_uri_t uri = {.uri = route.uri, .method = route.method, .handler = handler, .user_ctx = this};
         const esp_err_t result = httpd_register_uri_handler(server_, &uri);
         if (result != ESP_OK) { httpd_ssl_stop(server_); server_ = nullptr; return result; }
+    }
+    httpd_ssl_config_t sse_config = HTTPD_SSL_CONFIG_DEFAULT();
+    sse_config.httpd.ctrl_port = kSseControlPort;
+    sse_config.port_secure = kSsePort;
+    sse_config.httpd.max_uri_handlers = 1;
+    sse_config.httpd.max_open_sockets = 1;
+    sse_config.httpd.send_wait_timeout = 1;
+    sse_config.httpd.max_resp_headers = 12;
+    sse_config.httpd.stack_size = 8192;
+    sse_config.tls_handshake_timeout_ms = 5000;
+    sse_config.servercert = identity_.certificate().data();
+    sse_config.servercert_len = identity_.certificate().size();
+    sse_config.prvtkey_pem = identity_.private_key().data();
+    sse_config.prvtkey_len = identity_.private_key().size();
+    if (httpd_ssl_start(&sse_server_, &sse_config) != ESP_OK) {
+        sse_server_ = nullptr;
+        ESP_LOGE(kLogTag, "SSE HTTPS unavailable; administration remains active");
+    } else {
+        const httpd_uri_t route = {.uri = "/api/v1/events/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = this};
+        if (httpd_register_uri_handler(sse_server_, &route) != ESP_OK) {
+            stopping_.store(true);
+            httpd_ssl_stop(sse_server_);
+            sse_server_ = nullptr;
+            stopping_.store(false);
+            ESP_LOGE(kLogTag, "SSE route unavailable; administration remains active");
+        }
     }
     ESP_LOGI(kLogTag, "HTTPS ready: https://%s.local/ (or device IP)", provisioning_.hostname().c_str());
     // Объявляем только реально работающий HTTPS-сервис, один раз на загрузку.
@@ -243,34 +230,106 @@ esp_err_t AdminServer::handler(httpd_req_t* request)
     return static_cast<AdminServer*>(request->user_ctx)->handle(request);
 }
 
+esp_err_t AdminServer::stream_handler(httpd_req_t* request)
+{
+    return static_cast<AdminServer*>(request->user_ctx)->handle_stream(request);
+}
+
 void AdminServer::close_stream()
 {
-    if (stream_) stream_->close();
+    stream_.request_close();
+    std::shared_ptr<SseWakeTarget> wake_target;
+    {
+        std::lock_guard<std::mutex> lock(sse_wake_mutex_);
+        wake_target = sse_wake_target_;
+    }
+    if (wake_target) wake_target->wake();
+}
+
+void AdminServer::stop_servers()
+{
+    stopping_.store(true);
+    close_stream();
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(sse_wake_mutex_);
+            if (!sse_wake_target_) break;
+        }
+        vTaskDelay(1);
+    }
+    if (sse_server_) {
+        httpd_ssl_stop(sse_server_);
+        sse_server_ = nullptr;
+    }
+    if (server_) {
+        httpd_ssl_stop(server_);
+        server_ = nullptr;
+    }
 }
 
 esp_err_t AdminServer::handle_stream(httpd_req_t* request)
 {
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(request, "X-Content-Type-Options", "nosniff");
+    httpd_resp_set_hdr(request, "X-Frame-Options", "DENY");
+    httpd_resp_set_hdr(request, "Referrer-Policy", "no-referrer");
+    if (!header(request, "Cookie").empty() || !header(request, "X-CSRF-Token").empty())
+        return json_response(request, "400 Bad Request", "{\"error\":\"Hub routes do not accept session credentials\"}");
+    uint32_t generation = 0;
+    const HubAuthResult access = hub_auth_.authorize_bearer(header(request, "Authorization"), now_ms(), &generation);
+    if (access != HubAuthResult::Ok) {
+        publish(AuditType::Authentication, AuditResultCode::Rejected, AuditSource::Hub);
+        if (access == HubAuthResult::RateLimited) {
+            httpd_resp_set_hdr(request, "Retry-After", "60");
+            return json_response(request, "429 Too Many Requests", "{\"error\":\"Too many token attempts\"}");
+        }
+        return json_response(request, access == HubAuthResult::Malformed ? "400 Bad Request" : "401 Unauthorized", "{\"error\":\"Invalid Bearer token\"}");
+    }
     AuditCursor cursor;
     if (!parse_event_cursor(header(request, "Last-Event-ID"), &cursor))
         return json_response(request, "400 Bad Request", "{\"error\":\"Invalid Last-Event-ID\"}");
-    if (stream_ && !stream_->closed())
-        return json_response(request, "409 Conflict", "{\"error\":\"An event stream is already active\"}");
-    delete stream_;
-    stream_ = nullptr;
-    httpd_req_t* async_request = nullptr;
-    if (httpd_req_async_handler_begin(request, &async_request) != ESP_OK)
+    if (stopping_.load() || !sse_server_)
         return json_response(request, "503 Service Unavailable", "{\"error\":\"Event stream unavailable\"}");
-    httpd_resp_set_type(async_request, "text/event-stream");
-    httpd_resp_set_hdr(async_request, "Cache-Control", "no-store");
-    stream_ = new SseSession(*this, async_request, hub_auth_.generation());
-    const EventStreamResult result = stream_->start(cursor);
-    if (result == EventStreamResult::Ok) return ESP_OK;
-    delete stream_;
-    stream_ = nullptr;
-    const char* status = result == EventStreamResult::Busy || result == EventStreamResult::Reset ? "409 Conflict" : "503 Service Unavailable";
-    json_response(async_request, status, "{\"error\":\"Event cursor requires reset or stream is busy\"}");
-    httpd_req_async_handler_complete(async_request);
-    return ESP_OK;
+    uint32_t confirmed_generation = 0;
+    if (hub_auth_.authorize_bearer(header(request, "Authorization"), now_ms(), &confirmed_generation) != HubAuthResult::Ok ||
+        confirmed_generation != generation)
+        return json_response(request, "401 Unauthorized", "{\"error\":\"Invalid Bearer token\"}");
+    auto event_stream = std::make_shared<AuditEventStream>(audit_, 8);
+    auto wake_target = std::shared_ptr<SseWakeTarget>(new (std::nothrow) SseWakeTarget(generation));
+    if (!wake_target)
+        return json_response(request, "503 Service Unavailable", "{\"error\":\"Event stream unavailable\"}");
+    event_stream->set_ready_callback([wake_target] { wake_target->wake(); });
+    auto session = std::make_shared<SseSession>(event_stream, generation, now_ms());
+    const EventStreamResult result = stream_.admit(session, cursor);
+    if (result != EventStreamResult::Ok) {
+        event_stream->set_ready_callback({});
+        event_stream->close();
+        const char* status = result == EventStreamResult::Busy || result == EventStreamResult::Reset ? "409 Conflict" : "503 Service Unavailable";
+        return json_response(request, status, "{\"error\":\"Event cursor requires reset or stream is busy\"}");
+    }
+    wake_target->handler.store(xTaskGetCurrentTaskHandle());
+    {
+        std::lock_guard<std::mutex> lock(sse_wake_mutex_);
+        if (!stopping_.load()) sse_wake_target_ = wake_target;
+    }
+    httpd_resp_set_type(request, "text/event-stream");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    session->attach(std::make_shared<HttpSseTransport>(request));
+    while (!stopping_.load() && !session->completed()) {
+        if (session->process([this] { return hub_auth_.generation(); }, now_ms())) continue;
+        if (!session->completed()) ulTaskNotifyTake(pdTRUE, kSseSenderWakePeriod);
+    }
+    esp_err_t terminal_result = ESP_OK;
+    if (!session->write_failed()) terminal_result = httpd_resp_send_chunk(request, nullptr, 0);
+    event_stream->close();
+    event_stream->set_ready_callback({});
+    wake_target->handler.store(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(sse_wake_mutex_);
+        if (sse_wake_target_ == wake_target) sse_wake_target_.reset();
+    }
+    stream_.release(session);
+    return session->write_failed() ? ESP_FAIL : terminal_result;
 }
 
 esp_err_t AdminServer::handle(httpd_req_t* request)
@@ -302,7 +361,6 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             return json_response(request, access == HubAuthResult::Malformed ? "400 Bad Request" : "401 Unauthorized", "{\"error\":\"Invalid Bearer token\"}");
         }
     }
-    if (path == "/api/v1/events/stream") return handle_stream(request);
     const bool mutation = request->method == HTTP_POST || request->method == HTTP_DELETE;
     if (mutation && request->method == HTTP_POST) {
         const std::string origin = header(request, "Origin");
@@ -347,6 +405,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/users/rename") allowed = {"slot", "name"};
         if (path == "/api/users/role") allowed = {"slot", "role"};
         if (path == "/api/users/delete") allowed = {"slot"};
+        if (path == "/api/door-sensor") allowed = {"enabled", "contact"};
         if (!parse_admin_json(header(request, "Content-Type"), body, allowed, &fields)) {
             return json_response(request, "400 Bad Request", "{\"error\":\"Expected a JSON object with known string fields\"}");
         }
@@ -380,12 +439,12 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         return json_response(request, "200 OK", body + "]}");
     }
     if (path == "/api/audit/clear") {
-        const AuditResult result = audit_.store().clear();
-        publish(AuditType::System, result == AuditResult::Ok ? AuditResultCode::Cleared : AuditResultCode::Failed);
-        return json_response(request, result == AuditResult::Ok ? "200 OK" : "503 Service Unavailable", "{\"ok\":true}");
+        const bool cleared = audit_.clear();
+        publish(AuditType::System, cleared ? AuditResultCode::Cleared : AuditResultCode::Failed);
+        return json_response(request, cleared ? "200 OK" : "503 Service Unavailable", "{\"ok\":true}");
     }
     if (path == "/api/v1/status")
-        return json_response(request, "200 OK", "{\"api_version\":1,\"schema_version\":1,\"device\":" + provisioning_.status_json() + "}");
+        return json_response(request, "200 OK", "{\"api_version\":1,\"schema_version\":1,\"device\":" + device_status_json(provisioning_, door_sensor_, time_service_) + "}");
     if (path == "/api/v1/events") {
         EventQuery event_query;
         if (!parse_event_query(query, &event_query))
@@ -456,8 +515,19 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         return json_response(request, "200 OK", session_json(session));
     }
     if (path == "/api/session") return json_response(request, "200 OK", session_json(session));
-    if (path == "/api/status") return json_response(request, "200 OK", provisioning_.status_json());
+    if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_));
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
+    if (path == "/api/door-sensor") {
+        if ((fields["enabled"] != "true" && fields["enabled"] != "false") ||
+            (fields["contact"] != "nc" && fields["contact"] != "no"))
+            return json_response(request, "400 Bad Request", "{\"error\":\"enabled must be true/false and contact must be nc/no\"}");
+        const DoorSensorConfig config{fields["enabled"] == "true", fields["contact"] == "nc"};
+        const uint64_t command_id = door_sensor_.configure(config);
+        if (!command_id)
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"Door sensor command queue is busy or unavailable\"}");
+        return json_response(request, "202 Accepted", "{\"command_id\":" + std::to_string(command_id) +
+                             ",\"command_boot_id\":" + std::to_string(door_sensor_.command_boot_id()) + "}");
+    }
     if (path == "/api/enrollment/start" || path == "/api/enrollment/cancel" ||
         path == "/api/users/rename" || path == "/api/users/role" || path == "/api/users/delete") {
         FingerprintCommand command{};

@@ -23,22 +23,23 @@ body{font:16px system-ui;max-width:650px;margin:40px auto;padding:0 20px;backgro
 <p id="recoveryInfo"></p><button id="openRecovery">Open recovery AP (5 minutes)</button>
 <form id="apPassword"><label>Individual FingerGate AP password (8–63 printable ASCII characters)<input name="password" type="password" minlength="8" maxlength="63" autocomplete="new-password" required></label><button>Save AP password</button></form>
 <div id="wifiSection" hidden><h3>Wi-Fi setup</h3><form id="wifi"><label>SSID<input name="ssid" required maxlength="32"></label><label>Wi-Fi password<input name="password" type="password" autocomplete="off" maxlength="63"></label><button>Connect</button></form></div>
-<h2>Fingerprints</h2>
+  <h2>Fingerprints</h2>
 <p>New fingerprints are Users. Assign Master explicitly below (at most two). GPIO8 lights for one second when access is granted; openings have a ten-second cooldown.</p>
 <form id="enroll"><label>Fingerprint name (optional, up to 64 bytes)<input name="name" maxlength="64" autocomplete="off"></label><button id="enrollStart">Add fingerprint</button></form>
 <pre id="enrollmentStatus" role="status"></pre>
 <button id="cancelEnrollment" hidden>Cancel enrollment</button><button id="fingerprintRefresh">Refresh fingerprints / last access</button>
- <p id="accessStatus"></p><p id="quarantineStatus"></p><div id="users"></div>
+  <p id="accessStatus"></p><p id="quarantineStatus"></p><div id="users"></div>
+  <h2>Gate contact</h2><p id="doorStatus"></p><form id="doorSensor"><label><input name="enabled" type="checkbox"> Enable contact sensor</label><label>Contact type<select name="contact"><option value="nc">NC</option><option value="no">NO</option></select></label><button>Save contact settings</button></form>
  <h2>Audit journal</h2><button id="auditRefresh">Refresh journal</button><button id="auditClear">Clear journal</button><pre id="auditLog"></pre>
  <h2>Atlas hub token</h2><p>Create or rotate displays a new token once. Store it in Atlas before leaving this page.</p><input id="hubToken" readonly aria-label="New Atlas token"><button id="hubCreate">Create token</button><button id="hubRotate">Rotate token</button><button id="hubRevoke">Revoke token</button>
 </section>
 <button id="logout" hidden>Sign out</button>
 <script>
 const byId=id=>document.getElementById(id);
-let csrf='',pollTimer=0,fingerTimer=0,enrollmentId=0,commandPending=false,usersKey='',networkPending=false,lastNetwork=null,pendingWifiCommand=0;
+let csrf='',pollTimer=0,fingerTimer=0,enrollmentId=0,commandPending=false,usersKey='',networkPending=false,lastNetwork=null,pendingWifiCommand=0,pendingDoorCommand=0,pendingDoorBoot=0,doorDirty=false;
 const message=text=>{byId('message').textContent=text;};
 async function api(path,data){const options={credentials:'same-origin',headers:{}};if(data!==undefined){options.method='POST';options.headers={'Content-Type':'application/json','X-CSRF-Token':csrf};options.body=JSON.stringify(data);}const response=await fetch('/api/'+path,options);const value=await response.json();if(!response.ok){if(response.status===401)showLogin();throw Error(value.error||'Request failed');}return value;}
-function showLogin(){clearTimeout(pollTimer);clearTimeout(fingerTimer);csrf='';usersKey='';pendingWifiCommand=0;byId('hubToken').value='';['passwordSection','adminSection','logout'].forEach(id=>byId(id).hidden=true);byId('loginSection').hidden=false;}
+function showLogin(){clearTimeout(pollTimer);clearTimeout(fingerTimer);csrf='';usersKey='';pendingWifiCommand=0;pendingDoorCommand=0;pendingDoorBoot=0;doorDirty=false;byId('hubToken').value='';['passwordSection','adminSection','logout'].forEach(id=>byId(id).hidden=true);byId('loginSection').hidden=false;}
 async function showSession(value){csrf=value.csrf;byId('loginSection').hidden=true;byId('logout').hidden=false;byId('passwordSection').hidden=false;byId('adminSection').hidden=value.password_change_required;if(value.password_change_required){message('Replace the default administrator password to continue.');}else{message('Signed in.');await refresh();await refreshFingerprints();}}
 async function refresh(){
  clearTimeout(pollTimer);
@@ -49,14 +50,15 @@ async function refresh(){
   message(receipt.result==='ok'?state.message:'Wi-Fi trial was not started: '+receipt.result+'. Refresh network status before retrying.');
  }
  byId('network').textContent=state.message+'\nWi-Fi: '+(state.ssid||'not configured')+'\nSTA IP: '+(state.sta_ip||'not connected')+'\nAP IP: '+(state.ap_ip||'off')+'\nHostname: '+state.hostname+'.local'+'\nLast network trial: '+(state.last_trial||'none');
- byId('address').textContent=state.sta_ip?'Administration: https://'+state.sta_ip+'/ or https://'+state.hostname+'.local/':'';
+  byId('address').textContent=state.sta_ip?'Administration: https://'+state.sta_ip+'/ or https://'+state.hostname+'.local/':'';
+  const door=state.door||{},doorForm=byId('doorSensor'),doorStatus=byId('doorStatus'),doorReceipt=(door.command_receipts||[]).find(item=>item.id===pendingDoorCommand);if(pendingDoorCommand&&pendingDoorBoot!==door.command_boot_id){pendingDoorCommand=0;pendingDoorBoot=0;message('Contact setting outcome is unknown after restart. Refresh the active configuration before retrying.');}else if(pendingDoorCommand&&doorReceipt){pendingDoorCommand=0;pendingDoorBoot=0;doorDirty=false;message(doorReceipt.result==='ok'?'Contact settings applied.':'Contact settings were not applied: '+doorReceipt.result+'.');}else if(pendingDoorCommand&&door.oldest_retained_command_id>pendingDoorCommand){pendingDoorCommand=0;pendingDoorBoot=0;message('Contact setting outcome expired. Refresh the active configuration before retrying.');}if(doorStatus)doorStatus.textContent='Gate: '+(door.state||'unknown')+'; sensor '+(door.ready?'ready':'unavailable')+'; storage '+(door.storage_failure?'failed':'available')+'; contact '+(door.contact||'nc')+'; events not saved: '+(door.event_failures||0);if(doorForm?.elements&&!doorDirty){doorForm.elements.enabled.checked=!!door.enabled;doorForm.elements.contact.value=door.contact||'nc';}
  byId('finish').hidden=state.state!=='connected'||!state.ap_active||state.trial;
  byId('wifiSection').hidden=!state.ap_active;
  byId('wifi').querySelector('button').disabled=!!state.trial||!!state.ap_closing||networkPending;
  byId('openRecovery').disabled=!!state.ap_active||networkPending;
  byId('apPassword').hidden=!!state.ap_active;
  byId('recoveryInfo').textContent=state.ap_active?'AP '+state.ap_ssid+' is active'+(state.recovery?' for '+Math.ceil(state.ap_remaining_ms/1000)+' seconds':'')+'. Join this AP, then open https://192.168.4.1/ and sign in to change Wi-Fi. AP password: '+(state.ap_password_custom?'individual password you set.':'developer default (fingergate).'):'AP is off. Its password is '+(state.ap_password_custom?'individually configured.':'still the developer default.');
- if(state.ap_active||['connecting','restoring','reconnecting'].includes(state.state)||networkPending){
+  if(state.ap_active||['connecting','restoring','reconnecting'].includes(state.state)||networkPending||pendingDoorCommand){
   pollTimer=setTimeout(()=>refresh().catch(()=>message('Network connection changed. Rejoin FingerGate AP and open https://192.168.4.1/, or open the device HTTPS address on the saved network.')),1000);
  }
  return state;
@@ -88,6 +90,8 @@ async function networkCommand(path,data){
 }
 onForm('wifi',data=>networkCommand('wifi',data));
 onForm('apPassword',data=>networkCommand('network/ap-password',data));
+  byId('doorSensor').oninput=()=>{doorDirty=true;};
+  byId('doorSensor').onsubmit=async event=>{event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;try{const queued=await api('door-sensor',{enabled:event.target.elements.enabled.checked?'true':'false',contact:event.target.elements.contact.value});pendingDoorCommand=queued.command_id;pendingDoorBoot=queued.command_boot_id;doorDirty=true;message('Contact settings queued. Waiting for sensor task…');await refresh();}catch(error){message(error.message);}finally{button.disabled=false;}};
 byId('openRecovery').onclick=()=>networkCommand('network/recovery',{}).catch(e=>message(e.message));
 byId('refresh').onclick=()=>Promise.all([refresh(),refreshFingerprints()]).catch(e=>message(e.message));
 byId('finish').onclick=()=>networkCommand('acknowledge',{}).catch(e=>message(e.message));

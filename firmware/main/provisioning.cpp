@@ -16,12 +16,6 @@ namespace {
 constexpr char kLogTag[] = "provisioning";
 constexpr uint64_t kDisconnectWaitMs = 2000;
 constexpr uint64_t kSnapshotIntervalMs = 200;
-constexpr char kSetupPage[] =
-    "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-    "<title>Finger Gate Setup</title><h1>Finger Gate</h1>"
-    "<p><a href='https://192.168.4.1/'>Open HTTPS administration</a></p>"
-    "<p>Use your administrator password. Initial login: admin / admin.</p>";
-
 uint64_t now_ms() { return esp_timer_get_time() / 1000; }
 
 const char* result_name(NetworkResult result)
@@ -118,17 +112,12 @@ bool Provisioning::open_ap(const std::string& password)
         station_idle_ = true;
         radio_restarted_ = true;
     }
-    if (start_http_server() != ESP_OK) ESP_LOGW(kLogTag, "HTTP landing unavailable; use HTTPS at 192.168.4.1");
     ESP_LOGI(kLogTag, "Protected AP enabled: %s", ap_ssid_.c_str());
     return true;
 }
 
 bool Provisioning::close_ap()
 {
-    if (server_) {
-        if (httpd_stop(server_) != ESP_OK) return false;
-        server_ = nullptr;
-    }
     if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) return false;
     ESP_LOGI(kLogTag, "AP stopped; station lifecycle continues");
     return true;
@@ -193,24 +182,6 @@ void Provisioning::service_link(uint64_t now)
         link_.invalidate();
         lifecycle_.disconnected(attempt, now);
     }
-}
-
-esp_err_t Provisioning::start_http_server()
-{
-    if (server_) return ESP_OK;
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    ESP_RETURN_ON_ERROR(httpd_start(&server_, &config), kLogTag, "HTTP start failed");
-    const httpd_uri_t page = {.uri = "/", .method = HTTP_GET, .handler = setup_page_handler, .user_ctx = this};
-    const auto result = httpd_register_uri_handler(server_, &page);
-    if (result != ESP_OK) { httpd_stop(server_); server_ = nullptr; }
-    return result;
-}
-
-esp_err_t Provisioning::setup_page_handler(httpd_req_t* request)
-{
-    httpd_resp_set_type(request, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(request, kSetupPage);
 }
 
 std::string Provisioning::status_json()

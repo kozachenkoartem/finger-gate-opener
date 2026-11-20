@@ -1,5 +1,8 @@
 # Finger Gate Opener V1 Implementation Plan
 
+> Historical plan. Later relay, door-sensor, and time work supersedes its staged
+> GPIO10 assumptions.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Deliver a local-first, fingerprint-operated gate controller with secure web administration, audit history, and a relay-safe hardware integration.

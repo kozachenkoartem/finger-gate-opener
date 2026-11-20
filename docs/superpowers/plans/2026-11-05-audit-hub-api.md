@@ -1,5 +1,7 @@
 # Audit And Hub API Implementation Plan
 
+> Historical plan. Later completion work may extend its event and time contract.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Persist 512 security audit events and expose one authenticated Atlas hub through versioned REST, SSE, and a safe remote gate command.

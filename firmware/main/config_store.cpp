@@ -7,6 +7,7 @@ namespace {
 constexpr char kWifiKey[] = "wifi";
 constexpr char kRollbackKey[] = "wifi_rollback";
 constexpr char kApPasswordKey[] = "ap_password";
+constexpr char kDoorSensorKey[] = "door_sensor";
 constexpr char kDefaultApPassword[] = "fingergate";
 constexpr uint8_t kVersion = 1;
 
@@ -129,6 +130,27 @@ StoreResult ConfigStore::load_ap_password(std::string* password, bool* custom) c
     if (!valid_ap_password(loaded)) return StoreResult::Corrupt;
     *password = std::move(loaded);
     *custom = true;
+    return StoreResult::Ok;
+}
+
+StoreResult ConfigStore::save_door_sensor(const DoorSensorConfig& config)
+{
+    const std::vector<uint8_t> bytes{kVersion, static_cast<uint8_t>(config.enabled), static_cast<uint8_t>(config.normally_closed)};
+    return confirmed_put(storage_, kDoorSensorKey, bytes) ? StoreResult::Ok : StoreResult::Failed;
+}
+
+StoreResult ConfigStore::load_door_sensor(DoorSensorConfig* config) const
+{
+    if (!config) return StoreResult::Corrupt;
+    std::vector<uint8_t> bytes;
+    const StoreResult result = storage_.get(kDoorSensorKey, &bytes);
+    if (result == StoreResult::NotFound) {
+        *config = {};
+        return StoreResult::Ok;
+    }
+    if (result != StoreResult::Ok) return result;
+    if (bytes.size() != 3 || bytes[0] != kVersion || bytes[1] > 1 || bytes[2] > 1) return StoreResult::Corrupt;
+    *config = {bytes[1] != 0, bytes[2] != 0};
     return StoreResult::Ok;
 }
 }

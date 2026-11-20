@@ -1,5 +1,8 @@
 # Finger Gate Opener Design
 
+> Historical design record. Its staged GPIO10 assumptions predate the relay and
+> door-sensor completion; use the current hardware documentation instead.
+
 ## Intent
 
 Finger Gate Opener is a local fingerprint-controlled gate relay for an ESP32-C3 and R558S sensor. It must continue making local access decisions when Wi-Fi is unavailable, while providing a secured web interface for administration and audit records.

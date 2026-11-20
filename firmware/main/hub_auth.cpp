@@ -274,7 +274,7 @@ HubAuthResult HubAuth::revoke()
     return result;
 }
 
-HubAuthResult HubAuth::authorize_bearer(std::string_view header, uint64_t now_ms)
+HubAuthResult HubAuth::authorize_bearer(std::string_view header, uint64_t now_ms, uint32_t* generation)
 {
     constexpr std::string_view kPrefix = "Bearer ";
     std::array<uint8_t, 32> candidate{};
@@ -288,7 +288,11 @@ HubAuthResult HubAuth::authorize_bearer(std::string_view header, uint64_t now_ms
     const bool matches = well_formed && active_ && auth_crypto::constant_time_equal(candidate.data(), verifier_.data(), verifier_.size());
     auth_crypto::wipe(candidate.data(), candidate.size());
     if (loaded != HubAuthResult::Ok) return loaded;
-    if (matches) { failed_attempts_ = 0; return HubAuthResult::Ok; }
+    if (matches) {
+        failed_attempts_ = 0;
+        if (generation) *generation = generation_;
+        return HubAuthResult::Ok;
+    }
     if (now_ms != 0) {
         if (now_ms < failed_window_started_ms_ || now_ms - failed_window_started_ms_ >= kAuthorizationWindowMs) {
             failed_window_started_ms_ = now_ms;

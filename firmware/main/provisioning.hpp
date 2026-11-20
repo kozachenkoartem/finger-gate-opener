@@ -5,7 +5,6 @@
 #include <string>
 
 #include "esp_event.h"
-#include "esp_http_server.h"
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -37,8 +36,6 @@ private:
     };
 
     static void event_handler(void*, esp_event_base_t, int32_t, void*);
-    static esp_err_t setup_page_handler(httpd_req_t* request);
-    esp_err_t start_http_server();
     bool open_ap(const std::string& password) override;
     bool close_ap() override;
     bool connect(const WifiCredentials& credentials, uint32_t attempt) override;
@@ -50,7 +47,6 @@ private:
     void process_event(const Event& event);
 
     esp_netif_t* ap_netif_ = nullptr;
-    httpd_handle_t server_ = nullptr;
     KeyValueStore& storage_;
     FingerprintTask& fingerprint_task_;
     WifiLifecycle lifecycle_;

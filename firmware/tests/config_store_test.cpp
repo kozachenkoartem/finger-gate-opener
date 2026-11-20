@@ -2,6 +2,7 @@
 #include <iostream>
 
 #include "config_store.hpp"
+#include "door_sensor.hpp"
 #include "user_store.hpp"
 
 namespace {
@@ -141,6 +142,34 @@ void test_failed_recovery_cannot_overwrite_old_guard()
     require(config.load_wifi(&loaded) == fg::StoreResult::Ok && loaded.ssid == "old", "recovery is idempotent and succeeds after storage returns");
 }
 
+void test_door_sensor_configuration_round_trip_and_failures()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore config(storage);
+    fg::DoorSensorConfig door{true, false};
+    fg::DoorSensorConfig loaded{true, false};
+    require(config.load_door_sensor(&loaded) == fg::StoreResult::Ok && !loaded.enabled && loaded.normally_closed,
+            "missing door settings must disable sensor safely");
+    require(config.save_door_sensor(door) == fg::StoreResult::Ok, "door settings must persist");
+    require(config.load_door_sensor(&loaded) == fg::StoreResult::Ok && loaded.enabled && !loaded.normally_closed,
+            "door settings must survive reload");
+    storage.put("door_sensor", {2, 1, 1});
+    require(config.load_door_sensor(&loaded) == fg::StoreResult::Corrupt, "unknown door settings format must fail closed");
+
+    FaultStore faults;
+    fg::ConfigStore fault_config(faults);
+    require(fault_config.save_door_sensor({true, true}) == fg::StoreResult::Ok, "door baseline persists");
+    faults.failed_put = "door_sensor";
+    require(fault_config.save_door_sensor({true, false}) == fg::StoreResult::Failed, "unwritten door configuration fails");
+    require(fault_config.load_door_sensor(&loaded) == fg::StoreResult::Ok && loaded.enabled && loaded.normally_closed,
+            "failed save leaves the prior durable door configuration");
+    faults.persist_failure = true;
+    require(fault_config.save_door_sensor({true, false}) == fg::StoreResult::Ok,
+            "ambiguous door save succeeds only after matching readback");
+    require(fault_config.load_door_sensor(&loaded) == fg::StoreResult::Ok && loaded.enabled && !loaded.normally_closed,
+            "confirmed ambiguous write becomes the durable configuration");
+}
+
 }
 
 int main()
@@ -151,5 +180,6 @@ int main()
     test_individual_ap_password_and_validation();
     test_wifi_commit_fault_boundaries_and_reboot();
     test_failed_recovery_cannot_overwrite_old_guard();
+    test_door_sensor_configuration_round_trip_and_failures();
     return EXIT_SUCCESS;
 }

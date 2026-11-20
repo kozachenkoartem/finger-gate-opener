@@ -1,30 +1,19 @@
 #include "audit_events.hpp"
-
-#include <algorithm>
+#include "audit_event_format.hpp"
+#include "time_service.hpp"
 
 namespace fg {
-namespace {
-std::string json_string(const std::string& value)
-{
-    std::string escaped{"\""};
-    constexpr char kHex[] = "0123456789abcdef";
-    for (const unsigned char character : value) {
-        if (character == '\\') escaped += "\\\\";
-        else if (character == '"') escaped += "\\\"";
-        else if (character < 0x20) {
-            escaped += "\\u00";
-            escaped += kHex[character >> 4];
-            escaped += kHex[character & 0x0f];
-        } else escaped += static_cast<char>(character);
-    }
-    return escaped + '"';
-}
-}
+AuditPublisher::AuditPublisher(AuditStore& store, size_t capacity, TimeService* time_service)
+    : store_(store), queue_(capacity), time_service_(time_service) {}
 
-AuditPublisher::AuditPublisher(AuditStore& store, size_t capacity) : store_(store), queue_(capacity) {}
+void AuditPublisher::capture_timestamp(AuditRecord& record) const
+{
+    if (time_service_ && !record.timestamp_ms) record.timestamp_ms = time_service_->snapshot().timestamp_ms;
+}
 
 bool AuditPublisher::publish(AuditRecord record)
 {
+    capture_timestamp(record);
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock() || queue_.empty() || size_ == queue_.size()) {
         ++dropped_count_;
@@ -38,7 +27,9 @@ bool AuditPublisher::publish(AuditRecord record)
 size_t AuditPublisher::drain(size_t maximum)
 {
     size_t persisted = 0;
-    while (persisted < maximum) {
+    size_t attempted = 0;
+    while (attempted < maximum) {
+        std::unique_lock<std::mutex> operation_lock(operation_mutex_);
         AuditRecord record;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -47,16 +38,10 @@ size_t AuditPublisher::drain(size_t maximum)
             head_ = (head_ + 1) % queue_.size();
             --size_;
         }
+        ++attempted;
         AuditPage committed;
-        {
-            std::lock_guard<std::mutex> lock(storage_mutex_);
-            if (store_.append(record) != AuditResult::Ok ||
-                store_.read_after({}, AuditStore::kRecordCapacity, &committed) != AuditResult::Ok || committed.events.empty()) {
-                ++failed_count_;
-                continue;
-            }
-        }
-        if (committed.events.empty()) {
+        if (store_.append(record) != AuditResult::Ok ||
+            store_.read_after({}, AuditStore::kRecordCapacity, &committed) != AuditResult::Ok || committed.events.empty()) {
             ++failed_count_;
             continue;
         }
@@ -69,16 +54,11 @@ size_t AuditPublisher::drain(size_t maximum)
 
 bool AuditPublisher::append(AuditRecord record)
 {
+    capture_timestamp(record);
+    std::unique_lock<std::mutex> operation_lock(operation_mutex_);
     AuditPage committed;
-    {
-        std::lock_guard<std::mutex> lock(storage_mutex_);
-        if (store_.append(record) != AuditResult::Ok ||
-            store_.read_after({}, AuditStore::kRecordCapacity, &committed) != AuditResult::Ok || committed.events.empty()) {
-            ++failed_count_;
-            return false;
-        }
-    }
-    if (committed.events.empty()) {
+    if (store_.append(record) != AuditResult::Ok ||
+        store_.read_after({}, AuditStore::kRecordCapacity, &committed) != AuditResult::Ok || committed.events.empty()) {
         ++failed_count_;
         return false;
     }
@@ -88,54 +68,74 @@ bool AuditPublisher::append(AuditRecord record)
 
 void AuditPublisher::deliver(const AuditRecord& record)
 {
-    AuditSubscriber* subscriber = nullptr;
+    std::shared_ptr<AuditSubscriber> subscriber;
+    uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        last_committed_ = record.id;
-        if (subscriber_ && (record.id.epoch != subscriber_after_.epoch || record.id.sequence > subscriber_after_.sequence))
-            subscriber = subscriber_;
+        subscriber = subscriber_.lock();
+        if (!subscriber) {
+            subscriber_.reset();
+            return;
+        }
+        if (record.id.epoch == subscriber_after_.epoch && record.id.sequence <= subscriber_after_.sequence) return;
+        generation = subscription_generation_;
     }
-    if (!subscriber) return;
     const bool delivered = subscriber->on_audit_record(record);
     std::lock_guard<std::mutex> lock(mutex_);
-    if (subscriber_ != subscriber) return;
+    if (subscription_generation_ != generation || subscriber_.lock() != subscriber) return;
     if (delivered) subscriber_after_ = record.id;
-    else subscriber_ = nullptr;
+    else subscriber_.reset();
 }
 
-bool AuditPublisher::subscribe(AuditSubscriber& subscriber)
+bool AuditPublisher::subscribe(const std::shared_ptr<AuditSubscriber>& subscriber)
 {
+    if (!subscriber) return false;
+    std::unique_lock<std::mutex> operation_lock(operation_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
-    if (subscriber_) return false;
-    subscriber_ = &subscriber;
+    if (subscriber_.lock()) return false;
+    subscriber_ = subscriber;
     subscriber_after_ = {};
+    ++subscription_generation_;
     return true;
 }
 
-EventStreamResult AuditPublisher::subscribe_after(AuditSubscriber& subscriber, AuditCursor after, AuditPage* replay)
+EventStreamResult AuditPublisher::subscribe_after(const std::shared_ptr<AuditSubscriber>& subscriber, AuditCursor after, AuditPage* replay)
 {
-    if (!replay) return EventStreamResult::Unavailable;
-    for (;;) {
-        // Flash reads stay outside the ordering mutex; retry when a committed event races registration.
-        const AuditResult result = store_.read_after(after, AuditStore::kRecordCapacity, replay);
-        if (result == AuditResult::Invalid) return EventStreamResult::Reset;
-        if (result != AuditResult::Ok) return EventStreamResult::Unavailable;
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (subscriber_) return EventStreamResult::Busy;
-        if (last_committed_.epoch == replay->next_after.epoch && last_committed_.sequence > replay->next_after.sequence) {
-            after = replay->next_after;
-            continue;
-        }
-        subscriber_ = &subscriber;
-        subscriber_after_ = replay->next_after;
-        return EventStreamResult::Ok;
+    if (!subscriber || !replay) return EventStreamResult::Unavailable;
+    std::unique_lock<std::mutex> operation_lock(operation_mutex_);
+    const AuditResult result = store_.read_after(after, AuditStore::kRecordCapacity, replay);
+    if (result == AuditResult::Invalid) return EventStreamResult::Reset;
+    if (result != AuditResult::Ok) return EventStreamResult::Unavailable;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (subscriber_.lock()) return EventStreamResult::Busy;
+    subscriber_ = subscriber;
+    subscriber_after_ = replay->next_after;
+    ++subscription_generation_;
+    return EventStreamResult::Ok;
+}
+
+void AuditPublisher::unsubscribe(const std::shared_ptr<AuditSubscriber>& subscriber)
+{
+    if (!subscriber) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (subscriber_.lock() == subscriber) {
+        subscriber_.reset();
+        ++subscription_generation_;
     }
 }
 
-void AuditPublisher::unsubscribe(AuditSubscriber& subscriber)
+bool AuditPublisher::clear()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (subscriber_ == &subscriber) subscriber_ = nullptr;
+    std::unique_lock<std::mutex> operation_lock(operation_mutex_);
+    std::shared_ptr<AuditSubscriber> subscriber;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        subscriber = subscriber_.lock();
+        subscriber_.reset();
+        ++subscription_generation_;
+    }
+    if (subscriber) subscriber->on_audit_stream_retired();
+    return store_.clear() == AuditResult::Ok;
 }
 
 AuditEventStream::AuditEventStream(AuditPublisher& publisher, size_t capacity)
@@ -143,6 +143,9 @@ AuditEventStream::AuditEventStream(AuditPublisher& publisher, size_t capacity)
 
 EventStreamResult AuditEventStream::open(AuditCursor after, uint32_t token_generation, AuditPage* replay)
 {
+    const std::shared_ptr<AuditEventStream> stream = weak_from_this().lock();
+    if (!stream) return EventStreamResult::Unavailable;
+    uint64_t registration_generation = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (active_) return EventStreamResult::Busy;
@@ -151,12 +154,19 @@ EventStreamResult AuditEventStream::open(AuditCursor after, uint32_t token_gener
         queue_.clear();
         active_ = true;
         closed_ = false;
+        registration_generation = ++registration_generation_;
     }
-    const EventStreamResult result = publisher_.subscribe_after(*this, after, replay);
+    const EventStreamResult result = publisher_.subscribe_after(stream, after, replay);
     if (result != EventStreamResult::Ok) {
         std::lock_guard<std::mutex> lock(mutex_);
         active_ = false;
         closed_ = result != EventStreamResult::Busy;
+    } else {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_ || registration_generation_ != registration_generation) {
+            publisher_.unsubscribe(stream);
+            return EventStreamResult::Unavailable;
+        }
     }
     return result;
 }
@@ -171,14 +181,21 @@ void AuditEventStream::close()
         closed_ = true;
         queue_.clear();
         head_ = 0;
+        ++registration_generation_;
     }
-    if (unsubscribe) publisher_.unsubscribe(*this);
+    if (unsubscribe) publisher_.unsubscribe(weak_from_this().lock());
 }
 
 bool AuditEventStream::closed() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return closed_;
+}
+
+bool AuditEventStream::pending() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !queue_.empty();
 }
 
 bool AuditEventStream::take_next(uint32_t token_generation, AuditRecord* record)
@@ -196,7 +213,7 @@ bool AuditEventStream::take_next(uint32_t token_generation, AuditRecord* record)
             return true;
         }
     }
-    if (unsubscribe) publisher_.unsubscribe(*this);
+    if (unsubscribe) publisher_.unsubscribe(weak_from_this().lock());
     return false;
 }
 
@@ -217,6 +234,16 @@ bool AuditEventStream::on_audit_record(const AuditRecord& record)
     return true;
 }
 
+void AuditEventStream::on_audit_stream_retired()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_ = false;
+    closed_ = true;
+    queue_.clear();
+    head_ = 0;
+    ++registration_generation_;
+}
+
 void AuditEventStream::set_ready_callback(std::function<void()> callback)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -225,21 +252,7 @@ void AuditEventStream::set_ready_callback(std::function<void()> callback)
 
 std::string AuditEventStream::sse_frame(const AuditRecord& record)
 {
-    const char* const types[] = {"access", "enrollment", "user", "authentication", "network", "gate", "system"};
-    const char* const results[] = {"granted", "rejected", "accepted", "failed", "cleared"};
-    const size_t type = static_cast<size_t>(record.type);
-    const size_t result = static_cast<size_t>(record.result);
-    const std::string id = std::to_string(record.id.epoch) + ":" + std::to_string(record.id.sequence);
-    const std::string name(record.name.data(), std::find(record.name.begin(), record.name.end(), '\0'));
-    const std::string request_id(record.request_id.data(), std::find(record.request_id.begin(), record.request_id.end(), '\0'));
-    return "id: " + id + "\n" +
-           "event: " + std::string(type < std::size(types) ? types[type] : "system") + "." +
-           (result < std::size(results) ? results[result] : "failed") + "\n" +
-           "data: {\"id\":" + json_string(id) + ",\"type\":" + json_string(type < std::size(types) ? types[type] : "system") +
-           ",\"result\":" + json_string(result < std::size(results) ? results[result] : "failed") +
-           ",\"source\":" + std::to_string(static_cast<unsigned>(record.source)) + ",\"slot\":" +
-           std::to_string(record.slot) + ",\"name\":" + json_string(name) + ",\"request_id\":" +
-           json_string(request_id) + "}\n\n";
+    return audit_event_sse_frame(record);
 }
 
 }

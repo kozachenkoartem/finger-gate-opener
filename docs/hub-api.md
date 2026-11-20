@@ -9,6 +9,23 @@ Atlas connects over HTTPS and pins the device certificate or certificate
 fingerprint. A self-signed certificate is therefore acceptable only with an
 explicit pin; a certificate change requires Atlas to establish trust again.
 
+## Endpoint And Network Access
+
+Hub REST requests use `https://<device-host>:443/api/v1/...`. The sole SSE
+endpoint is `https://<device-host>:8443/api/v1/events/stream`. Port 8443 uses
+the same device certificate and private-key identity as port 443, so Atlas pins
+the same TLS identity for both connections. Permit TCP 443 and TCP 8443 only
+from the trusted LAN or Atlas firewall zone; never expose either device port to
+the Internet.
+
+Port 443 permits two total shared client sockets across the UI, administrator
+API, and Hub REST, and those requests remain independent while a stream is open
+on port 8443. Port 8443 has one separate client socket and only the SSE route.
+Atlas uses one Hub SSE connection. If it reconnects before the old connection
+has closed, the new connection waits at the port-8443 connection layer; Atlas
+must retry after the old connection retires rather than expecting a second stream
+or an HTTP 409 response.
+
 ## Token
 
 An authenticated device administrator creates or rotates exactly one Atlas token
@@ -54,11 +71,86 @@ has `id`, `event`, and a one-line JSON `data`; its event name is
 `<type>.<result>`. `Last-Event-ID` resumes at the next sequence. Retained replay
 and live subscription are ordered so no event can disappear between them.
 
-Only one SSE client is supported. A second subscriber receives `409 Conflict`.
-If the bounded outgoing queue is full or sending fails, the server closes the
-stream. Atlas reconnects using its last completed ID and reads history via SSE or
-REST. Token rotation or revocation closes the active stream before a replacement
-token can subscribe.
+Only one SSE client is supported. The one-client port-8443 socket limit serializes
+an overlapping reconnect; a second stream is not admitted and no `409 Conflict`
+response is promised. If the bounded outgoing queue is full or sending fails, the
+server closes the stream. Atlas reconnects using its last completed ID and reads
+history via SSE or REST. Token rotation or revocation closes the active stream
+before a replacement token can subscribe.
+
+Atlas connects with, for example:
+
+```text
+https://finger-gate-XXXX.local:8443/api/v1/events/stream
+```
+
+## Door Events
+
+The optional GPIO5 dry contact records physical gate movement independently of
+access control. A stable contact transition produces `door.opened` or
+`door.closed` with source `door_sensor`; it neither grants nor denies access and
+does not prove a preceding relay command moved the gate. Conversely, a successful
+fingerprint or Hub gate command is a separate `gate.*` event and does not promise
+a door event.
+
+REST keeps its numeric v1 fields and adds semantic fields. A door-opened event is
+returned exactly in this shape (example values vary):
+
+```json
+{
+  "id": "7:42",
+  "event": "door.opened",
+  "source_name": "door_sensor",
+  "door_state": "open",
+  "elapsed_ms": 123456,
+  "timestamp_ms": 1732032000123,
+  "slot": 0,
+  "name": "",
+  "request_id": "",
+  "type": 7,
+  "type_name": "door",
+  "result": 5,
+  "result_name": "opened",
+  "source": 4
+}
+```
+
+SSE uses the same common fields, but keeps its existing string `type` and
+`result` and numeric `source`:
+
+```text
+id: 7:42
+event: door.opened
+data: {"id":"7:42","event":"door.opened","source_name":"door_sensor","door_state":"open","elapsed_ms":123456,"timestamp_ms":1732032000123,"slot":0,"name":"","request_id":"","type":"door","result":"opened","source":4}
+```
+
+For non-door records `door_state` is `"unknown"`. All event IDs remain opaque;
+the example values are not a schema for constructing cursors.
+
+## Time
+
+The device starts ESP-NETIF SNTP with `pool.ntp.org` after network initialization
+and never waits for it before local access, relay control, cooldown, debounce, or
+event delivery. `GET /api/v1/status` returns `device.time` with `available`,
+`synchronized`, and nullable `last_sync_age_ms`.
+
+`timestamp_ms` is a UTC Unix epoch in milliseconds captured when the event occurs.
+It is `null` before the current boot receives its first SNTP synchronization and
+for legacy records written before UTC support; neither is retroactively assigned a
+time from a later sync or from Atlas reception. Clients choose presentation timezone
+and must not treat UTC as local time.
+
+After a successful sync, the running clock continues to supply timestamps during
+a network outage (holdover); `last_sync_age_ms` shows the age of that most recent
+successful synchronization. A reboot, failed SNTP setup, or a boot that has not
+yet synchronized reports unknown UTC again. SNTP is ordinary network time, not an
+authenticated or precision-certified physical-edge clock.
+
+Acceptance check: with network available, wait for `synchronized: true`, record an
+event, and verify its numeric UTC timestamp and client-side timezone conversion.
+Then repeat without network or before synchronization: local fingerprint and Hub
+access must still work, while new event timestamps remain `null` until a current-
+boot synchronization occurs.
 
 ## Gate Command
 
@@ -84,9 +176,10 @@ a pulse that has started finishes normally.
 
 The dedicated flash journal retains up to 512 events. It records fingerprint
 results, gate-pulse decisions, enrollment results, user changes, authentication
-results, hub-token lifecycle, and hub gate requests. Event types are `access`,
-`enrollment`, `user`, `authentication`, `network`, `gate`, and `system`; sources
-are `fingerprint`, `admin`, `hub`, and `device`.
+results, hub-token lifecycle, hub gate requests, and enabled door-contact
+transitions. Event types are `access`, `enrollment`, `user`, `authentication`,
+`network`, `gate`, `system`, and `door`; sources are `fingerprint`, `admin`,
+`hub`, `device`, and `door_sensor`.
 
 Secrets never appear in the journal, REST, SSE, logs, or error text: this
 includes token values, passwords, Wi-Fi credentials, and TLS private keys. Names

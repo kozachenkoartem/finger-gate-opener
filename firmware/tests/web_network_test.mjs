@@ -6,7 +6,7 @@ const html = fs.readFileSync(process.argv[2], 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const elements = new Map();
 const element = id => {
-    if (!elements.has(id)) elements.set(id, {hidden:false, disabled:false, textContent:'', value:'', querySelector:()=>({disabled:false})});
+    if (!elements.has(id)) elements.set(id, {hidden:false, disabled:false, textContent:'', value:'', elements:{enabled:{checked:false},contact:{value:'nc'}}, querySelector:()=>({disabled:false})});
     return elements.get(id);
 };
 let status = {
@@ -38,3 +38,19 @@ assert.equal(element('hubToken').value, 'new-token-once', 'only an explicit crea
 await vm.runInContext('showLogin()', context);
 assert.equal(element('hubToken').value, '', 'a previously issued token is removed rather than rendered in a later session');
 console.log('Hub token one-time display: PASS');
+
+status = {...status, door:{ready:true, enabled:false, contact:'nc', state:'closed', storage_failure:false,
+    event_failures:0, command:{id:12,result:'queued'}, command_receipts:[], oldest_retained_command_id:0, command_boot_id:44}};
+element('doorSensor').elements.enabled.checked = true;
+element('doorSensor').elements.contact.value = 'no';
+await vm.runInContext('pendingDoorCommand=12; pendingDoorBoot=44; doorDirty=true; refresh()', context);
+assert.equal(element('doorSensor').elements.enabled.checked, true, 'door polling preserves a pending edited enabled value');
+assert.equal(element('doorSensor').elements.contact.value, 'no', 'door polling preserves a pending edited contact value');
+
+status = {...status, door:{...status.door, enabled:true, contact:'no', command:null,
+    command_receipts:[{id:12,result:'ok'}], oldest_retained_command_id:12}};
+await vm.runInContext('refresh()', context);
+assert.match(element('message').textContent, /Contact settings applied/, 'terminal door receipt is reported to the administrator');
+assert.match(element('doorStatus').textContent, /sensor ready.*storage available/i,
+    'door storage failure and sensor readiness are reported independently');
+console.log('Door command UI lifecycle: PASS');
