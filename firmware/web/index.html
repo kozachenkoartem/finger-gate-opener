@@ -21,15 +21,17 @@ body{font:16px system-ui;max-width:650px;margin:40px auto;padding:0 20px;backgro
 <h2>Device and network</h2><pre id="network"></pre><p id="address"></p>
 <button id="refresh">Refresh status</button><button id="finish" hidden>Finish setup and close AP</button>
 <p id="recoveryInfo"></p><button id="openRecovery">Open recovery AP (5 minutes)</button>
+<p id="maintenanceInfo"></p><button id="startMaintenance">Start AP-only maintenance</button><button id="stopMaintenance" hidden>Finish maintenance</button>
 <form id="apPassword"><label>Individual FingerGate AP password (8–63 printable ASCII characters)<input name="password" type="password" minlength="8" maxlength="63" autocomplete="new-password" required></label><button>Save AP password</button></form>
 <div id="wifiSection" hidden><h3>Wi-Fi setup</h3><form id="wifi"><label>SSID<input name="ssid" required maxlength="32"></label><label>Wi-Fi password<input name="password" type="password" autocomplete="off" maxlength="63"></label><button>Connect</button></form></div>
   <h2>Fingerprints</h2>
-<p>New fingerprints are Users. Assign Master explicitly below (at most two). GPIO8 lights for one second when access is granted; openings have a ten-second cooldown.</p>
+<p>New fingerprints are Users. Assign Master explicitly below (at most two). GPIO8 and the relay pulse when access is granted; openings have a ten-second cooldown.</p>
 <form id="enroll"><label>Fingerprint name (optional, up to 64 bytes)<input name="name" maxlength="64" autocomplete="off"></label><button id="enrollStart">Add fingerprint</button></form>
 <pre id="enrollmentStatus" role="status"></pre>
 <button id="cancelEnrollment" hidden>Cancel enrollment</button><button id="fingerprintRefresh">Refresh fingerprints / last access</button>
   <p id="accessStatus"></p><p id="quarantineStatus"></p><div id="users"></div>
   <h2>Gate contact</h2><p id="doorStatus"></p><form id="doorSensor"><label><input name="enabled" type="checkbox"> Enable contact sensor</label><label>Contact type<select name="contact"><option value="nc">NC</option><option value="no">NO</option></select></label><button>Save contact settings</button></form>
+  <h2>Gate pulse</h2><p id="pulseStatus"></p><form id="gatePulse"><label>Pulse duration, milliseconds (50-1000)<input name="milliseconds" type="number" min="50" max="1000" step="1" required></label><button>Save pulse duration</button></form>
  <h2>Audit journal</h2><button id="auditRefresh">Refresh journal</button><button id="auditClear">Clear journal</button><pre id="auditLog"></pre>
  <h2>Atlas hub token</h2><p>Create or rotate displays a new token once. Store it in Atlas before leaving this page.</p><input id="hubToken" readonly aria-label="New Atlas token"><button id="hubCreate">Create token</button><button id="hubRotate">Rotate token</button><button id="hubRevoke">Revoke token</button>
 </section>
@@ -55,9 +57,14 @@ async function refresh(){
  byId('finish').hidden=state.state!=='connected'||!state.ap_active||state.trial;
  byId('wifiSection').hidden=!state.ap_active;
  byId('wifi').querySelector('button').disabled=!!state.trial||!!state.ap_closing||networkPending;
- byId('openRecovery').disabled=!!state.ap_active||networkPending;
- byId('apPassword').hidden=!!state.ap_active;
- byId('recoveryInfo').textContent=state.ap_active?'AP '+state.ap_ssid+' is active'+(state.recovery?' for '+Math.ceil(state.ap_remaining_ms/1000)+' seconds':'')+'. Join this AP, then open https://192.168.4.1/ and sign in to change Wi-Fi. AP password: '+(state.ap_password_custom?'individual password you set.':'developer default (fingergate).'):'AP is off. Its password is '+(state.ap_password_custom?'individually configured.':'still the developer default.');
+  byId('openRecovery').disabled=!!state.ap_active||networkPending;
+  byId('startMaintenance').hidden=!state.ap_active||!!state.maintenance||!!state.maintenance_entering;
+  byId('startMaintenance').disabled=!!state.trial||!!state.ap_closing||!!state.maintenance_entering||networkPending;
+  byId('stopMaintenance').hidden=!state.maintenance;
+  byId('stopMaintenance').disabled=networkPending;
+  byId('apPassword').hidden=!!state.ap_active;
+  byId('recoveryInfo').textContent=state.ap_active?'AP '+state.ap_ssid+' is active'+(state.recovery?' for '+Math.ceil(state.ap_remaining_ms/1000)+' seconds':'')+'. Join this AP, then open https://192.168.4.1/ and sign in to change Wi-Fi. AP password: '+(state.ap_password_custom?'individual password you set.':'developer default (fingergate).'):'AP is off. Its password is '+(state.ap_password_custom?'individually configured.':'still the developer default.');
+  byId('maintenanceInfo').textContent=state.maintenance?'AP-only maintenance is active. Station reconnection and recovery transitions are paused until maintenance finishes.':state.maintenance_entering?'Disconnecting the station before AP-only maintenance.':'Maintenance is available only while connected through the FingerGate AP.';
   if(state.ap_active||['connecting','restoring','reconnecting'].includes(state.state)||networkPending||pendingDoorCommand){
   pollTimer=setTimeout(()=>refresh().catch(()=>message('Network connection changed. Rejoin FingerGate AP and open https://192.168.4.1/, or open the device HTTPS address on the saved network.')),1000);
  }
@@ -68,11 +75,11 @@ async function refreshAudit(){const value=await api('audit');byId('auditLog').te
 function onForm(id,action){byId(id).onsubmit=async event=>{event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;try{await action(Object.fromEntries(new FormData(event.target)));event.target.reset();}catch(error){message(error.message);}finally{button.disabled=false;}};}
 onForm('login',async data=>showSession(await api('login',data)));
 onForm('password',async data=>{await api('password',data);showLogin();message('Password saved. Sign in with your new password.');});
-async function networkCommand(path,data){
+async function networkCommand(path,data,method='POST'){
  if(networkPending)throw Error('Wait for the current network command.');
  networkPending=true;
  try{
-  const queued=await api(path,data);
+   const queued=method==='POST'?await api(path,data):await (async()=>{const response=await fetch('/api/'+path,{method,credentials:'same-origin',headers:{'X-CSRF-Token':csrf}});const value=await response.json();if(!response.ok)throw Error(value.error||'Request failed');return value;})();
   if(path==='wifi'){pendingWifiCommand=queued.command_id;message('New Wi-Fi trial queued. Keep connected to FingerGate AP at https://192.168.4.1/ to watch the result. Failed trials restore the previous network.');pollTimer=setTimeout(()=>refresh().catch(()=>message('Reconnect to FingerGate AP and open https://192.168.4.1/ to check the trial result.')),1000);return;}
   if(path==='acknowledge'){clearTimeout(pollTimer);message('AP closure queued. Rejoin your local Wi-Fi and open the HTTPS address shown above.');byId('finish').hidden=true;return;}
   for(let attempt=0;attempt<15;attempt++){
@@ -80,9 +87,9 @@ async function networkCommand(path,data){
    let state;
    try{state=await refresh();}catch(error){if(path==='network/recovery'){message('Recovery AP request accepted. If this connection dropped, join FingerGate AP and open https://192.168.4.1/ with your existing administrator password.');return;}throw error;}
    const result=state.network_command;
-   if(result?.id===queued.command_id&&!['reserved','queued'].includes(result.result)){
+    if(result?.id===queued.command_id&&!['reserved','queued','quiescing'].includes(result.result)){
     if(result.result!=='ok')throw Error('Network command: '+result.result);
-    message(path==='network/ap-password'?'AP password saved. The next recovery opening may briefly reconnect Wi-Fi to apply it.':'Recovery AP opened. Join it before changing the station network.');return;
+     message(path==='network/ap-password'?'AP password saved. The next recovery opening may briefly reconnect Wi-Fi to apply it.':path==='maintenance'?(method==='POST'?'AP-only maintenance started.':'Maintenance ended; saved Wi-Fi is reconnecting.'):'Recovery AP opened. Join it before changing the station network.');return;
    }
   }
   throw Error('Network command outcome is not yet available; refresh status before retrying.');
@@ -93,6 +100,8 @@ onForm('apPassword',data=>networkCommand('network/ap-password',data));
   byId('doorSensor').oninput=()=>{doorDirty=true;};
   byId('doorSensor').onsubmit=async event=>{event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;try{const queued=await api('door-sensor',{enabled:event.target.elements.enabled.checked?'true':'false',contact:event.target.elements.contact.value});pendingDoorCommand=queued.command_id;pendingDoorBoot=queued.command_boot_id;doorDirty=true;message('Contact settings queued. Waiting for sensor task…');await refresh();}catch(error){message(error.message);}finally{button.disabled=false;}};
 byId('openRecovery').onclick=()=>networkCommand('network/recovery',{}).catch(e=>message(e.message));
+byId('startMaintenance').onclick=()=>networkCommand('maintenance',{}).catch(e=>message(e.message));
+byId('stopMaintenance').onclick=()=>networkCommand('maintenance',undefined,'DELETE').catch(e=>message(e.message));
 byId('refresh').onclick=()=>Promise.all([refresh(),refreshFingerprints()]).catch(e=>message(e.message));
 byId('finish').onclick=()=>networkCommand('acknowledge',{}).catch(e=>message(e.message));
 byId('logout').onclick=async()=>{try{await api('logout',{});showLogin();message('Signed out.');}catch(e){message(e.message);}};
@@ -104,7 +113,9 @@ function renderFingerprints(value){
  byId('enrollStart').disabled=!value.ready||enrollment.active||commandPending;
  byId('cancelEnrollment').hidden=!enrollment.active;
  byId('accessStatus').textContent='Last access: '+(value.last_access||'none')+'; slot '+(value.last_match_slot??'—');
- byId('quarantineStatus').textContent=value.quarantined?.length?'Denied/quarantined slots: '+value.quarantined.join(', '):'';
+  byId('quarantineStatus').textContent=value.quarantined?.length?'Denied/quarantined slots: '+value.quarantined.join(', '):'';
+  byId('pulseStatus').textContent='Configured pulse: '+(value.gate_pulse_ms||150)+' ms. Changes apply to the next access pulse.';
+  const pulseInput=byId('gatePulse').elements.milliseconds;if(document.activeElement!==pulseInput)pulseInput.value=value.gate_pulse_ms||150;
  const key=JSON.stringify([value.users,value.quarantined,!!enrollment.active,commandPending]);
  const editingName=byId('users').contains(document.activeElement)&&document.activeElement.tagName==='INPUT';
  if(key!==usersKey&&!editingName){
@@ -143,6 +154,7 @@ async function fingerprintCommand(route,data){
  }finally{commandPending=false;await refreshFingerprints();}
 }
 onForm('enroll',data=>fingerprintCommand('enrollment/start',data));
+byId('gatePulse').onsubmit=event=>{event.preventDefault();fingerprintCommand('gate-pulse',Object.fromEntries(new FormData(event.target))).catch(error=>message(error.message));};
 byId('cancelEnrollment').onclick=()=>fingerprintCommand('enrollment/cancel',{operation_id:String(enrollmentId)}).catch(e=>message(e.message));
  byId('fingerprintRefresh').onclick=()=>refreshFingerprints().catch(e=>message(e.message));
  byId('hubCreate').onclick=()=>issueHubToken().catch(e=>message(e.message));

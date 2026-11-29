@@ -94,7 +94,7 @@ void test_pulse_failures_leave_outputs_inactive()
     }
 }
 
-void test_timer_callback_completes_one_second_pulse()
+void test_timer_callback_completes_configured_pulse()
 {
     reset();
     fg::GateActuator actuator;
@@ -102,14 +102,29 @@ void test_timer_callback_completes_one_second_pulse()
     hardware.now_us = 100000;
     const fg::PulseResult pulse = actuator.pulse();
     require(pulse.accepted && pulse.started_ms == 100, "pulse returns its start timestamp");
-    require(hardware.timer.alarm_count == 1000100, "timer arms exactly one million ticks after current count");
+    require(hardware.timer.alarm_count == 150100, "timer arms the default 150 ms after current count");
     require(hardware.led_level == 0 && hardware.relay_level == 1, "pulse activates LED and relay together");
-    hardware.now_us += 999000;
-    require(hardware.led_level == 0 && hardware.relay_level == 1, "outputs remain active at 999 ms");
+    hardware.now_us += 149000;
+    require(hardware.led_level == 0 && hardware.relay_level == 1, "outputs remain active before configured duration");
     hardware.now_us += 1000;
     fire_alarm();
-    require_inactive("alarm callback deactivates outputs at 1000 ms");
+    require_inactive("alarm callback deactivates outputs at 150 ms");
     require(actuator.pulse().accepted, "completed pulse allows a subsequent pulse");
+}
+
+void test_pulse_duration_bounds_and_active_snapshot()
+{
+    reset();
+    fg::GateActuator actuator;
+    require(!actuator.set_pulse_ms(49) && !actuator.set_pulse_ms(1001), "out-of-range pulse durations rejected");
+    require(actuator.set_pulse_ms(50) && actuator.initialize() == ESP_OK, "minimum pulse duration accepted");
+    require(actuator.set_pulse_ms(1000), "maximum pulse duration accepted");
+    require(actuator.pulse().accepted && hardware.timer.alarm_count == 1000100, "configured duration sets timer ticks");
+    require(actuator.set_pulse_ms(50), "pulse update accepted while output is active");
+    require(hardware.timer.alarm_count == 1000100, "active pulse retains its original duration");
+    fire_alarm();
+    require_inactive("completion leaves outputs inactive after an active update");
+    require(actuator.pulse().accepted && hardware.timer.alarm_count == 50100, "updated duration applies to the next pulse");
 }
 
 }
@@ -162,6 +177,7 @@ int main()
     test_safe_output_configuration_sets_levels_before_output_mode();
     test_initialization_failures_leave_outputs_inactive();
     test_pulse_failures_leave_outputs_inactive();
-    test_timer_callback_completes_one_second_pulse();
+    test_timer_callback_completes_configured_pulse();
+    test_pulse_duration_bounds_and_active_snapshot();
     return EXIT_SUCCESS;
 }

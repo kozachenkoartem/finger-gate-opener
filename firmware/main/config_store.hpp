@@ -2,6 +2,7 @@
 
 #include "provisioning_state.hpp"
 #include "door_sensor.hpp"
+#include "gate_pulse.hpp"
 #include "user_store.hpp"
 
 namespace fg {
@@ -20,6 +21,8 @@ public:
     StoreResult load_ap_password(std::string* password, bool* custom) const;
     StoreResult save_door_sensor(const DoorSensorConfig& config);
     StoreResult load_door_sensor(DoorSensorConfig* config) const;
+    StoreResult save_gate_pulse_ms(uint32_t milliseconds);
+    StoreResult load_gate_pulse_ms(uint32_t* milliseconds) const;
 
 private:
     KeyValueStore& storage_;

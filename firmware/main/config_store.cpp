@@ -8,8 +8,10 @@ constexpr char kWifiKey[] = "wifi";
 constexpr char kRollbackKey[] = "wifi_rollback";
 constexpr char kApPasswordKey[] = "ap_password";
 constexpr char kDoorSensorKey[] = "door_sensor";
+constexpr char kGatePulseKey[] = "gate_pulse_ms";
 constexpr char kDefaultApPassword[] = "fingergate";
 constexpr uint8_t kVersion = 1;
+constexpr uint8_t kGatePulseVersion = 1;
 
 std::vector<uint8_t> encode_wifi(const WifiCredentials& credentials)
 {
@@ -151,6 +153,29 @@ StoreResult ConfigStore::load_door_sensor(DoorSensorConfig* config) const
     if (result != StoreResult::Ok) return result;
     if (bytes.size() != 3 || bytes[0] != kVersion || bytes[1] > 1 || bytes[2] > 1) return StoreResult::Corrupt;
     *config = {bytes[1] != 0, bytes[2] != 0};
+    return StoreResult::Ok;
+}
+
+StoreResult ConfigStore::save_gate_pulse_ms(uint32_t milliseconds)
+{
+    if (!valid_gate_pulse_ms(milliseconds)) return StoreResult::Corrupt;
+    const std::vector<uint8_t> bytes{kGatePulseVersion, static_cast<uint8_t>(milliseconds),
+                                     static_cast<uint8_t>(milliseconds >> 8)};
+    return confirmed_put(storage_, kGatePulseKey, bytes) ? StoreResult::Ok : StoreResult::Failed;
+}
+
+StoreResult ConfigStore::load_gate_pulse_ms(uint32_t* milliseconds) const
+{
+    if (!milliseconds) return StoreResult::Corrupt;
+    *milliseconds = kDefaultGatePulseMs;
+    std::vector<uint8_t> bytes;
+    const StoreResult result = storage_.get(kGatePulseKey, &bytes);
+    if (result == StoreResult::NotFound) return result;
+    if (result != StoreResult::Ok) return result;
+    if (bytes.size() != 3 || bytes[0] != kGatePulseVersion) return StoreResult::Corrupt;
+    const uint32_t loaded = static_cast<uint32_t>(bytes[1]) | (static_cast<uint32_t>(bytes[2]) << 8);
+    if (!valid_gate_pulse_ms(loaded)) return StoreResult::Corrupt;
+    *milliseconds = loaded;
     return StoreResult::Ok;
 }
 }

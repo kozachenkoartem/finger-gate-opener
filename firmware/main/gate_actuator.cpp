@@ -18,7 +18,6 @@ constexpr uint32_t kLedActiveLevel = 0;
 constexpr uint32_t kRelayInactiveLevel = 0;
 constexpr uint32_t kRelayActiveLevel = 1;
 constexpr uint32_t kTimerHz = 1000000;
-constexpr uint64_t kPulseTicks = 1000000;
 constexpr char kLogTag[] = "gate_led";
 
 esp_err_t set_inactive_levels()
@@ -68,6 +67,15 @@ esp_err_t GateActuator::initialize()
     return ESP_OK;
 }
 
+bool GateActuator::set_pulse_ms(uint32_t milliseconds)
+{
+    if (!valid_gate_pulse_ms(milliseconds)) return false;
+    portENTER_CRITICAL(&pulse_mux_);
+    pulse_ms_ = milliseconds;
+    portEXIT_CRITICAL(&pulse_mux_);
+    return true;
+}
+
 bool IRAM_ATTR GateActuator::alarm(gptimer_handle_t, const gptimer_alarm_event_data_t*, void* context)
 {
     auto* gate = static_cast<GateActuator*>(context);
@@ -86,10 +94,12 @@ PulseResult GateActuator::pulse()
     portENTER_CRITICAL(&pulse_mux_);
     if (active_) { portEXIT_CRITICAL(&pulse_mux_); return {}; }
     active_ = true;
+    const uint32_t pulse_ms = pulse_ms_;
+    const uint64_t pulse_ticks = static_cast<uint64_t>(pulse_ms) * (kTimerHz / 1000);
     uint64_t count = 0;
     gptimer_alarm_config_t alarm_config = {};
     esp_err_t result = gptimer_get_raw_count(timer_, &count);
-    alarm_config.alarm_count = count + kPulseTicks;
+    alarm_config.alarm_count = count + pulse_ticks;
     if (result == ESP_OK) result = gptimer_set_alarm_action(timer_, &alarm_config);
     if (result != ESP_OK) {
         set_inactive_levels();
@@ -105,7 +115,7 @@ PulseResult GateActuator::pulse()
         return {};
     }
     portEXIT_CRITICAL(&pulse_mux_);
-    ESP_LOGI(kLogTag, "Access pulse: GPIO8 LED and GPIO10 relay active for 1000 ms");
+    ESP_LOGI(kLogTag, "Access pulse: GPIO8 LED and GPIO10 relay active for %lu ms", static_cast<unsigned long>(pulse_ms));
     return {true, started_ms};
 }
 }

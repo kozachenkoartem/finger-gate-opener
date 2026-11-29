@@ -170,6 +170,25 @@ void test_door_sensor_configuration_round_trip_and_failures()
             "confirmed ambiguous write becomes the durable configuration");
 }
 
+void test_gate_pulse_configuration_round_trip_and_fallback()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore config(storage);
+    uint32_t milliseconds = 0;
+    require(config.load_gate_pulse_ms(&milliseconds) == fg::StoreResult::NotFound && milliseconds == fg::kDefaultGatePulseMs,
+            "missing pulse setting uses the default");
+    require(config.save_gate_pulse_ms(50) == fg::StoreResult::Ok && config.load_gate_pulse_ms(&milliseconds) == fg::StoreResult::Ok && milliseconds == 50,
+            "minimum pulse setting persists");
+    require(config.save_gate_pulse_ms(1000) == fg::StoreResult::Ok && config.load_gate_pulse_ms(&milliseconds) == fg::StoreResult::Ok && milliseconds == 1000,
+            "maximum pulse setting persists");
+    require(config.save_gate_pulse_ms(49) == fg::StoreResult::Corrupt && config.save_gate_pulse_ms(1001) == fg::StoreResult::Corrupt,
+            "out-of-range pulse settings are rejected");
+    storage.put("gate_pulse_ms", {2, 150, 0});
+    milliseconds = 0;
+    require(config.load_gate_pulse_ms(&milliseconds) == fg::StoreResult::Corrupt && milliseconds == fg::kDefaultGatePulseMs,
+            "corrupt pulse setting falls back to the default");
+}
+
 }
 
 int main()
@@ -181,5 +200,6 @@ int main()
     test_wifi_commit_fault_boundaries_and_reboot();
     test_failed_recovery_cannot_overwrite_old_guard();
     test_door_sensor_configuration_round_trip_and_failures();
+    test_gate_pulse_configuration_round_trip_and_fallback();
     return EXIT_SUCCESS;
 }

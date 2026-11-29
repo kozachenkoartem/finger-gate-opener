@@ -27,6 +27,7 @@ bool WifiLifecycle::initialize(uint64_t now)
     }
     have_saved_ = loaded == StoreResult::Ok;
     initialized_ = true;
+    startup_fallback_deadline_ = now + kStartupFallbackMs;
     if (have_saved_) connect_saved(Attempt::Saved, now);
     else {
         if (!port_.open_ap(ap_password_)) {
@@ -64,12 +65,13 @@ void WifiLifecycle::connect_saved(Attempt kind, uint64_t now)
 NetworkResult WifiLifecycle::open_recovery(uint64_t now)
 {
     if (!initialized_) return NetworkResult::NotReady;
-    if (status_.ap_active || status_.trial) return NetworkResult::Busy;
+    if (maintenance_ != Maintenance::None || status_.ap_active || status_.trial) return NetworkResult::Busy;
     if (!port_.open_ap(ap_password_)) {
         if (port_.ap_restarted_station() && have_saved_) connect_saved(Attempt::Restore, now);
         return NetworkResult::DriverFailed;
     }
     status_.ap_active = true;
+    startup_fallback_deadline_ = 0;
     status_.recovery = true;
     status_.ap_closing = false;
     status_.ap_deadline_ms = now + kApLifetimeMs;
@@ -86,7 +88,7 @@ NetworkResult WifiLifecycle::open_recovery(uint64_t now)
 NetworkResult WifiLifecycle::set_ap_password(const std::string& password)
 {
     if (!initialized_) return NetworkResult::NotReady;
-    if (status_.ap_active || status_.trial) return NetworkResult::Busy;
+    if (maintenance_ != Maintenance::None || status_.ap_active || status_.trial) return NetworkResult::Busy;
     if (!valid_ap_password(password)) return NetworkResult::Invalid;
     if (config_.save_ap_password(password) != StoreResult::Ok) return NetworkResult::StorageFailed;
     ap_password_ = password;
@@ -98,7 +100,7 @@ NetworkResult WifiLifecycle::set_ap_password(const std::string& password)
 NetworkResult WifiLifecycle::configure_wifi(const WifiCredentials& credentials, uint64_t now)
 {
     if (!initialized_) return NetworkResult::NotReady;
-    if (!status_.ap_active || status_.trial || status_.ap_closing) return NetworkResult::Busy;
+    if (maintenance_ != Maintenance::None || !status_.ap_active || status_.trial || status_.ap_closing) return NetworkResult::Busy;
     if (!valid_wifi_credentials(credentials)) return NetworkResult::Invalid;
     candidate_ = credentials;
     failure_indication_until_ = 0;
@@ -135,6 +137,7 @@ void WifiLifecycle::fail_trial(uint64_t now, const char* message)
 
 void WifiLifecycle::got_ip(uint32_t attempt, const std::string& ip, uint64_t now)
 {
+    if (maintenance_ != Maintenance::None) return;
     if (attempt != attempt_id_ || ip.empty() || (attempt_kind_ == Attempt::None && !status_.connected)) return;
     if (attempt_kind_ == Attempt::Trial && (now >= attempt_deadline_ ||
         (status_.recovery && status_.ap_deadline_ms && now >= status_.ap_deadline_ms))) {
@@ -161,6 +164,7 @@ void WifiLifecycle::got_ip(uint32_t attempt, const std::string& ip, uint64_t now
     }
     status_.state = "connected";
     status_.connected = true;
+    startup_fallback_deadline_ = 0;
     status_.sta_ip = ip;
     status_.ssid = saved_.ssid;
     attempt_kind_ = Attempt::None;
@@ -168,6 +172,7 @@ void WifiLifecycle::got_ip(uint32_t attempt, const std::string& ip, uint64_t now
 
 void WifiLifecycle::disconnected(uint32_t attempt, uint64_t now)
 {
+    if (maintenance_ != Maintenance::None) return;
     if (attempt != attempt_id_) return;
     if (attempt_kind_ == Attempt::Trial) {
         fail_trial(now, "New Wi-Fi failed; restoring previous network");
@@ -184,6 +189,7 @@ void WifiLifecycle::disconnected(uint32_t attempt, uint64_t now)
 
 void WifiLifecycle::event_loss(uint64_t now)
 {
+    if (maintenance_ != Maintenance::None) return;
     if (status_.trial) fail_trial(now, "Wi-Fi event loss; restoring previous network");
     else if (have_saved_) {
         status_.message = "Wi-Fi event loss; verifying saved connection again";
@@ -200,20 +206,77 @@ void WifiLifecycle::event_loss(uint64_t now)
 
 NetworkResult WifiLifecycle::acknowledge(uint64_t now)
 {
-    if (!status_.ap_active || !status_.connected || status_.trial) return NetworkResult::Busy;
+    if (maintenance_ != Maintenance::None || !status_.ap_active || !status_.connected || status_.trial) return NetworkResult::Busy;
     const auto deadline = now + 500;
     status_.ap_deadline_ms = status_.ap_deadline_ms ? std::min(deadline, status_.ap_deadline_ms) : deadline;
+    return NetworkResult::Ok;
+}
+
+NetworkResult WifiLifecycle::enter_maintenance(uint64_t now)
+{
+    if (!initialized_) return NetworkResult::NotReady;
+    if (!status_.ap_active || status_.trial || status_.ap_closing || maintenance_ != Maintenance::None) return NetworkResult::Busy;
+    if (!port_.disconnect()) return NetworkResult::DriverFailed;
+    maintenance_ = Maintenance::Entering;
+    maintenance_deadline_ = now + kMaintenanceQuiesceMs;
+    status_.maintenance_entering = true;
+    status_.state = "maintenance_quiescing";
+    status_.message = "Waiting for station shutdown before maintenance";
+    status_.indication = ProvisioningIndication::AccessPoint;
+    return NetworkResult::Ok;
+}
+
+NetworkResult WifiLifecycle::exit_maintenance(uint64_t now)
+{
+    if (!initialized_) return NetworkResult::NotReady;
+    if (maintenance_ != Maintenance::Active) return NetworkResult::Busy;
+    maintenance_ = Maintenance::None;
+    status_.maintenance = false;
+    if (have_saved_) connect_saved(Attempt::Restore, now);
+    else {
+        status_.state = "ap_ready";
+        status_.message = "Setup access point is ready";
+    }
     return NetworkResult::Ok;
 }
 
 void WifiLifecycle::poll(uint64_t now)
 {
     if (!initialized_) return;
+    if (maintenance_ == Maintenance::Entering) {
+        if (port_.station_idle()) {
+            maintenance_ = Maintenance::Active;
+            maintenance_deadline_ = 0;
+            clear_ip();
+            attempt_kind_ = Attempt::None;
+            retry_at_ = 0;
+            status_.maintenance_entering = false;
+            status_.maintenance = true;
+            status_.state = "maintenance";
+            status_.message = "Maintenance access point is active; station transitions are paused";
+        } else if (now >= maintenance_deadline_) {
+            maintenance_ = Maintenance::None;
+            maintenance_deadline_ = 0;
+            status_.maintenance_entering = false;
+            if (have_saved_) {
+                connect_saved(Attempt::Restore, now);
+                status_.message = "Station shutdown timed out; restoring saved Wi-Fi";
+            } else {
+                status_.state = "ap_ready";
+                status_.message = "Station shutdown timed out; setup access point remains active";
+            }
+        }
+        return;
+    }
+    if (maintenance_ == Maintenance::Active) return;
     if (failure_indication_until_ && now >= failure_indication_until_) {
         failure_indication_until_ = 0;
         status_.indication = status_.trial ? ProvisioningIndication::Connecting : status_.ap_active
             ? (status_.last_trial == "success" ? ProvisioningIndication::Connected : ProvisioningIndication::AccessPoint)
             : (status_.connected ? ProvisioningIndication::Idle : ProvisioningIndication::Connecting);
+    }
+    if (startup_fallback_deadline_ && now >= startup_fallback_deadline_ && !status_.connected && !status_.ap_active) {
+        if (open_recovery(now) == NetworkResult::Ok) startup_fallback_deadline_ = 0;
     }
     if (attempt_kind_ != Attempt::None && now >= attempt_deadline_) {
         if (attempt_kind_ == Attempt::Trial) fail_trial(now, "New Wi-Fi timed out; restoring previous network");

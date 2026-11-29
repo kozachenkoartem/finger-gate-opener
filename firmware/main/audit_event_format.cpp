@@ -23,7 +23,7 @@ std::string json_string(const std::string& value)
 
 const char* type_name(AuditType type)
 {
-    constexpr const char* kTypes[] = {"access", "enrollment", "user", "authentication", "network", "gate", "system", "door"};
+    constexpr const char* kTypes[] = {"access", "enrollment", "user", "authentication", "network", "gate", "system", "door", "gate_pulse"};
     const size_t index = static_cast<size_t>(type);
     return index < std::size(kTypes) ? kTypes[index] : "system";
 }

@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "mdns.h"
 
 namespace fg {
@@ -43,6 +45,15 @@ extern const unsigned char kPageStart[] asm("_binary_index_html_start");
 extern const unsigned char kPageEnd[] asm("_binary_index_html_end");
 
 uint64_t now_ms() { return esp_timer_get_time() / 1000; }
+
+bool request_from_ap_subnet(httpd_req_t* request)
+{
+    sockaddr_in peer = {};
+    socklen_t size = sizeof(peer);
+    if (getpeername(httpd_req_to_sockfd(request), reinterpret_cast<sockaddr*>(&peer), &size) != 0 ||
+        peer.sin_family != AF_INET) return false;
+    return (ntohl(peer.sin_addr.s_addr) & 0xffffff00U) == 0xc0a80400U;
+}
 
 std::string device_status_json(Provisioning& provisioning, const DoorSensor& door_sensor, const TimeService& time_service)
 {
@@ -157,7 +168,7 @@ esp_err_t AdminServer::initialize()
     stopping_.store(false);
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.httpd.ctrl_port = kAdminControlPort;
-    config.httpd.max_uri_handlers = 25;
+    config.httpd.max_uri_handlers = 30;
     config.httpd.max_open_sockets = 2;
     config.httpd.send_wait_timeout = 1;
     config.httpd.max_resp_headers = 12;
@@ -175,8 +186,10 @@ esp_err_t AdminServer::initialize()
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
                             {"/api/enrollment/cancel", HTTP_POST}, {"/api/users/rename", HTTP_POST},
                              {"/api/users/role", HTTP_POST}, {"/api/users/delete", HTTP_POST},
-                              {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST},
-                              {"/api/door-sensor", HTTP_POST}}) {
+                                {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST},
+                               {"/api/door-sensor", HTTP_POST}, {"/api/gate-pulse", HTTP_GET},
+                               {"/api/gate-pulse", HTTP_POST}, {"/api/maintenance", HTTP_GET},
+                               {"/api/maintenance", HTTP_POST}, {"/api/maintenance", HTTP_DELETE}}) {
         const httpd_uri_t uri = {.uri = route.uri, .method = route.method, .handler = handler, .user_ctx = this};
         const esp_err_t result = httpd_register_uri_handler(server_, &uri);
         if (result != ESP_OK) { httpd_ssl_stop(server_); server_ = nullptr; return result; }
@@ -406,6 +419,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/users/role") allowed = {"slot", "role"};
         if (path == "/api/users/delete") allowed = {"slot"};
         if (path == "/api/door-sensor") allowed = {"enabled", "contact"};
+        if (path == "/api/gate-pulse") allowed = {"milliseconds"};
         if (!parse_admin_json(header(request, "Content-Type"), body, allowed, &fields)) {
             return json_response(request, "400 Bad Request", "{\"error\":\"Expected a JSON object with known string fields\"}");
         }
@@ -516,7 +530,19 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
     }
     if (path == "/api/session") return json_response(request, "200 OK", session_json(session));
     if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_));
+    if (path == "/api/maintenance" && request->method == HTTP_GET)
+        return json_response(request, "200 OK", provisioning_.maintenance_json());
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
+    if (path == "/api/gate-pulse" && request->method == HTTP_GET)
+        return json_response(request, "200 OK", fingerprints_.gate_pulse_json());
+    if (path == "/api/gate-pulse") {
+        uint32_t milliseconds = 0;
+        if (!parse_unsigned(fields["milliseconds"], kMaxGatePulseMs, &milliseconds) || !valid_gate_pulse_ms(milliseconds))
+            return json_response(request, "400 Bad Request", "{\"error\":\"Pulse must be an integer from 50 to 1000 milliseconds\"}");
+        const CommandReceipt receipt = fingerprints_.set_gate_pulse(milliseconds);
+        if (!receipt.id) return json_response(request, "503 Service Unavailable", "{\"error\":\"Fingerprint command queue is full or unavailable\"}");
+        return json_response(request, "202 Accepted", "{\"command_id\":" + std::to_string(receipt.id) + "}");
+    }
     if (path == "/api/door-sensor") {
         if ((fields["enabled"] != "true" && fields["enabled"] != "false") ||
             (fields["contact"] != "nc" && fields["contact"] != "no"))
@@ -574,10 +600,16 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (result == AuthResult::Ok) clear_cookie(request);
         return auth_response(request, result);
     }
-    if (path == "/api/wifi" || path == "/api/acknowledge" || path == "/api/network/recovery" || path == "/api/network/ap-password") {
+    if (path == "/api/wifi" || path == "/api/acknowledge" || path == "/api/network/recovery" ||
+        path == "/api/network/ap-password" || path == "/api/maintenance") {
         const auto operation = path == "/api/wifi" ? NetworkOperation::Configure :
             path == "/api/acknowledge" ? NetworkOperation::Acknowledge :
-            path == "/api/network/recovery" ? NetworkOperation::Recovery : NetworkOperation::ApPassword;
+            path == "/api/network/recovery" ? NetworkOperation::Recovery :
+            path == "/api/network/ap-password" ? NetworkOperation::ApPassword :
+            request->method == HTTP_POST ? NetworkOperation::MaintenanceStart : NetworkOperation::MaintenanceStop;
+        if ((operation == NetworkOperation::MaintenanceStart || operation == NetworkOperation::MaintenanceStop) &&
+            (!provisioning_.ap_active() || !request_from_ap_subnet(request)))
+            return json_response(request, "403 Forbidden", "{\"error\":\"Maintenance mode requires the active FingerGate access point\"}");
         const WifiCredentials credentials = operation == NetworkOperation::Configure ? WifiCredentials{fields["ssid"], fields["password"]} : WifiCredentials{};
         if ((operation == NetworkOperation::Configure && !valid_wifi_credentials(credentials)) ||
             (operation == NetworkOperation::ApPassword && !valid_ap_password(fields["password"]))) {

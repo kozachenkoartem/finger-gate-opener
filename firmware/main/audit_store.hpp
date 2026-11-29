@@ -13,7 +13,7 @@
 namespace fg {
 
 enum class AuditResult { Ok, Invalid, Corrupt, Unavailable };
-enum class AuditType : uint8_t { Access, Enrollment, User, Authentication, Network, Gate, System, Door };
+enum class AuditType : uint8_t { Access, Enrollment, User, Authentication, Network, Gate, System, Door, GatePulse };
 enum class AuditResultCode : uint8_t { Granted, Rejected, Accepted, Failed, Cleared, Opened, Closed };
 enum class AuditSource : uint8_t { Fingerprint, Admin, Hub, Device, DoorSensor };
 

@@ -21,6 +21,8 @@ public:
     esp_err_t start();
     void poll();
     std::string status_json();
+    std::string maintenance_json();
+    bool ap_active();
     const std::string& hostname() const { return hostname_; }
     uint32_t reserve(NetworkOperation operation, const WifiCredentials& credentials = {}, const std::string& password = {});
     void finish_response(uint32_t id, bool sent);
@@ -40,6 +42,7 @@ private:
     bool close_ap() override;
     bool connect(const WifiCredentials& credentials, uint32_t attempt) override;
     bool disconnect() override;
+    bool station_idle() const override { return station_idle_; }
     bool ap_restarted_station() const override { return radio_restarted_; }
     bool configure_ap(const std::string& password);
     void service_link(uint64_t now);
@@ -64,6 +67,7 @@ private:
     bool station_idle_ = true;
     bool start_pending_ = false;
     uint64_t next_snapshot_ = 0;
+    uint32_t maintenance_start_id_ = 0;
     std::mutex mutex_;
     NetworkRequests requests_;
     WifiStatus cached_;

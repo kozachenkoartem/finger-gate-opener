@@ -41,7 +41,7 @@ public:
     virtual uint64_t now_ms() const = 0;
 };
 
-enum class FingerprintCommandType { Enroll, Cancel, Rename, SetRole, Delete, HubOpen };
+enum class FingerprintCommandType { Enroll, Cancel, Rename, SetRole, Delete, HubOpen, SetGatePulse };
 struct FingerprintCommand {
     FingerprintCommandType type;
     uint16_t slot = 0;

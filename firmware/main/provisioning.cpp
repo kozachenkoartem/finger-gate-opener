@@ -190,6 +190,19 @@ std::string Provisioning::status_json()
     return snapshot_;
 }
 
+std::string Provisioning::maintenance_json()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::string("{\"active\":") + (cached_.maintenance ? "true" : "false") +
+        ",\"entering\":" + (cached_.maintenance_entering ? "true" : "false") + "}";
+}
+
+bool Provisioning::ap_active()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cached_.ap_active;
+}
+
 uint32_t Provisioning::reserve(NetworkOperation operation, const WifiCredentials& credentials, const std::string& password)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -212,7 +225,8 @@ void Provisioning::publish()
         ",\"hostname\":" + json_quote(hostname_) + ",\"ap_ip\":" + json_quote(status.ap_active ? "192.168.4.1" : "") +
         ",\"ap_ssid\":" + json_quote(ap_ssid_) + ",\"ap_active\":" + (status.ap_active ? "true" : "false") +
         ",\"recovery\":" + (status.recovery ? "true" : "false") + ",\"trial\":" + (status.trial ? "true" : "false") +
-        ",\"ap_closing\":" + (status.ap_closing ? "true" : "false") +
+        ",\"ap_closing\":" + (status.ap_closing ? "true" : "false") + ",\"maintenance\":" + (status.maintenance ? "true" : "false") +
+        ",\"maintenance_entering\":" + (status.maintenance_entering ? "true" : "false") +
         ",\"last_trial\":" + json_quote(status.last_trial) + ",\"ap_password_custom\":" + (status.custom_ap_password ? "true" : "false") +
         ",\"ap_remaining_ms\":" + std::to_string(status.ap_deadline_ms > now ? status.ap_deadline_ms - now : 0);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -259,6 +273,11 @@ void Provisioning::poll()
     }
     service_link(now_ms());
     lifecycle_.poll(now_ms());
+    if (maintenance_start_id_ && !lifecycle_.status().maintenance_entering) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        requests_.completed(maintenance_start_id_, lifecycle_.status().maintenance ? "ok" : "driver_failed");
+        maintenance_start_id_ = 0;
+    }
     NetworkRequest command;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -272,9 +291,14 @@ void Provisioning::poll()
         case NetworkOperation::Configure: result = lifecycle_.configure_wifi({command.ssid, command.password}, now_ms()); break;
         case NetworkOperation::ApPassword: result = lifecycle_.set_ap_password(command.password); break;
         case NetworkOperation::Acknowledge: result = lifecycle_.acknowledge(now_ms()); break;
+        case NetworkOperation::MaintenanceStart: result = lifecycle_.enter_maintenance(now_ms()); break;
+        case NetworkOperation::MaintenanceStop: result = lifecycle_.exit_maintenance(now_ms()); break;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        requests_.completed(command.id, result_name(result));
+        if (command.operation == NetworkOperation::MaintenanceStart && result == NetworkResult::Ok) {
+            maintenance_start_id_ = command.id;
+            requests_.completed(command.id, "quiescing");
+        } else requests_.completed(command.id, result_name(result));
         ESP_LOGI(kLogTag, "Audit: network command %lu result %s", static_cast<unsigned long>(command.id), result_name(result));
     }
     if (command.id || now_ms() >= next_snapshot_) { publish(); next_snapshot_ = now_ms() + kSnapshotIntervalMs; }

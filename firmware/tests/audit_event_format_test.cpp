@@ -87,6 +87,15 @@ void test_door_fields_include_persisted_elapsed_time()
     }
     require(sse.find("event: door.opened\n") != std::string::npos, "SSE event line matches payload");
 }
+
+void test_gate_pulse_event_is_distinct()
+{
+    AuditRecord record;
+    record.type = AuditType::GatePulse;
+    record.result = AuditResultCode::Accepted;
+    require(audit_event_rest_json(record).find("\"event\":\"gate_pulse.accepted\"") != std::string::npos,
+            "pulse setting has a distinct retained audit event");
+}
 }
 
 int main()
@@ -94,5 +103,6 @@ int main()
     test_existing_access_fields_keep_their_wire_types();
     test_timestamp_is_additive_and_numeric_when_known();
     test_door_fields_include_persisted_elapsed_time();
+    test_gate_pulse_event_is_distinct();
     return EXIT_SUCCESS;
 }

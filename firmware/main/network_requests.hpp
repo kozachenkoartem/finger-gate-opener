@@ -5,7 +5,7 @@
 #include "wifi_lifecycle.hpp"
 
 namespace fg {
-enum class NetworkOperation { Recovery, Configure, ApPassword, Acknowledge };
+enum class NetworkOperation { Recovery, Configure, ApPassword, Acknowledge, MaintenanceStart, MaintenanceStop };
 
 struct NetworkRequest {
     uint32_t id = 0;
@@ -24,10 +24,12 @@ public:
         if (pending_.id || status.state == "initializing") return 0;
         if ((operation == NetworkOperation::Configure && !valid_wifi_credentials(credentials)) ||
             (operation == NetworkOperation::ApPassword && !valid_ap_password(password))) return 0;
-        const bool eligible = operation == NetworkOperation::Recovery ? !status.ap_active && !status.trial :
+        const bool eligible = operation == NetworkOperation::Recovery ? !status.maintenance && !status.maintenance_entering && !status.ap_active && !status.trial :
             operation == NetworkOperation::ApPassword ? !status.ap_active && !status.trial :
-            operation == NetworkOperation::Configure ? status.ap_active && !status.trial && !status.ap_closing :
-            status.ap_active && status.connected && !status.trial;
+            operation == NetworkOperation::Configure ? status.ap_active && !status.maintenance && !status.maintenance_entering && !status.trial && !status.ap_closing :
+            operation == NetworkOperation::Acknowledge ? status.ap_active && status.connected && !status.trial && !status.maintenance && !status.maintenance_entering :
+            operation == NetworkOperation::MaintenanceStart ? status.ap_active && !status.trial && !status.ap_closing && !status.maintenance && !status.maintenance_entering :
+            status.maintenance;
         if (!eligible) return 0;
         pending_ = {};
         pending_.id = next_++;

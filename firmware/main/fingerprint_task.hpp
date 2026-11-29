@@ -8,6 +8,7 @@
 #include "freertos/queue.h"
 #include "fingerprint_controller.hpp"
 #include "gate_actuator.hpp"
+#include "gate_pulse.hpp"
 #include "indicator.hpp"
 #include "r558s_driver.hpp"
 #include "hub_auth.hpp"
@@ -21,7 +22,9 @@ public:
     void start();
     void set_provisioning(ProvisioningIndicatorState state);
     CommandReceipt submit(const FingerprintCommand& command);
+    CommandReceipt set_gate_pulse(uint32_t milliseconds);
     std::string snapshot_json();
+    std::string gate_pulse_json();
 
 private:
     struct QueuedCommand {
@@ -33,6 +36,7 @@ private:
         uint32_t operation_id;
         AuditSource source;
         char request_id[65];
+        uint32_t pulse_ms;
     };
     static void task_entry(void* context);
     void run();
@@ -49,6 +53,7 @@ private:
     std::string snapshot_json_ = "{\"ready\":false,\"users\":[],\"commands\":[],\"quarantined\":[],\"enrollment\":{\"active\":false,\"state\":\"initializing\",\"id\":0}}";
     std::array<CommandReceipt, 8> receipts_{};
     size_t receipt_index_ = 0;
+    std::atomic<uint32_t> gate_pulse_ms_{kDefaultGatePulseMs};
     GateActuator gate_;
     r558s::Driver driver_{UART_NUM_1, 2, 4, 57600};
 };

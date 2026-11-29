@@ -18,12 +18,13 @@ public:
     bool close_ap() override { ++closes; return close_ok; }
     bool connect(const fg::WifiCredentials& credentials, uint32_t attempt) override
     { targets.push_back(credentials.ssid); current = attempt; return connect_ok; }
-    bool disconnect() override { ++disconnects; return true; }
+    bool disconnect() override { ++disconnects; return disconnect_ok; }
+    bool station_idle() const override { return station_is_idle; }
     std::vector<std::string> targets;
     std::string ap_password;
     uint32_t current = 0;
     int opens = 0, closes = 0, disconnects = 0;
-    bool open_ok = true, close_ok = true, connect_ok = true;
+    bool open_ok = true, close_ok = true, connect_ok = true, disconnect_ok = true, station_is_idle = true;
 };
 
 void test_switch_failure_returns_to_old_network()
@@ -197,6 +198,83 @@ void test_late_ip_and_overflow_cannot_commit_candidate()
     fg::WifiCredentials saved;
     require(fg::ConfigStore(storage).load_wifi(&saved) == fg::StoreResult::Ok && saved.ssid == "old", "late IP and overflow preserve accepted credentials");
 }
+
+void test_startup_fallback_is_absolute_and_retries()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore(storage).save_wifi({"saved", "password"});
+    Port port;
+    fg::WifiLifecycle wifi(storage, port);
+    require(wifi.initialize(0), "saved Wi-Fi lifecycle initializes");
+    wifi.poll(29999);
+    require(port.opens == 0, "startup fallback does not open before the absolute deadline");
+    port.open_ok = false;
+    wifi.poll(30000);
+    require(port.opens == 1 && !wifi.status().ap_active, "fallback reports a failed AP start without moving the deadline");
+    port.open_ok = true;
+    wifi.poll(30001);
+    require(port.opens == 2 && wifi.status().ap_active && wifi.status().recovery,
+            "startup fallback retries recovery AP creation after its fixed deadline");
+}
+
+void test_maintenance_waits_for_sta_quiescence_before_becoming_active()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore(storage).save_wifi({"saved", "password"});
+    Port port;
+    fg::WifiLifecycle wifi(storage, port);
+    require(wifi.initialize(0), "saved Wi-Fi lifecycle initializes");
+    wifi.got_ip(port.current, "10.0.0.2", 1);
+    require(wifi.open_recovery(2) == fg::NetworkResult::Ok, "recovery AP opens before maintenance");
+    const auto deadline = wifi.status().ap_deadline_ms;
+    port.station_is_idle = false;
+    require(wifi.enter_maintenance(3) == fg::NetworkResult::Ok, "active AP enters maintenance mode");
+    require(wifi.status().maintenance_entering && !wifi.status().maintenance && wifi.status().connected,
+            "maintenance is not active until station disconnect is confirmed");
+    wifi.got_ip(port.current, "10.0.0.3", 4);
+    wifi.poll(4);
+    require(wifi.status().maintenance_entering && !wifi.status().maintenance && wifi.status().connected,
+            "an in-flight association cannot complete while maintenance is quiescing");
+    port.station_is_idle = true;
+    wifi.poll(5);
+    require(!wifi.status().maintenance_entering && wifi.status().maintenance && !wifi.status().connected,
+            "only confirmed station quiescence activates the maintenance lease");
+    const auto connections = port.targets.size();
+    wifi.disconnected(port.current, 6);
+    wifi.event_loss(7);
+    wifi.poll(deadline + 1000);
+    require(port.targets.size() == connections && port.closes == 0 && wifi.status().ap_active,
+            "maintenance lease blocks STA retries, recovery cleanup, and AP expiry");
+    require(wifi.open_recovery(deadline + 1001) == fg::NetworkResult::Busy &&
+                wifi.configure_wifi({"other", "password"}, deadline + 1001) == fg::NetworkResult::Busy,
+            "maintenance lease rejects competing recovery and station transitions");
+    require(wifi.exit_maintenance(deadline + 1002) == fg::NetworkResult::Ok, "explicit normal mode exit releases maintenance");
+    require(!wifi.status().maintenance && port.targets.size() == connections + 1,
+            "lease cleanup resumes the saved station connection");
+    wifi.poll(deadline + 1002);
+    require(port.closes == 1 && !wifi.status().ap_active,
+            "expired recovery AP closes after maintenance cleanup");
+}
+
+void test_maintenance_quiesce_timeout_restores_saved_station()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore(storage).save_wifi({"saved", "password"});
+    Port port;
+    fg::WifiLifecycle wifi(storage, port);
+    require(wifi.initialize(0), "saved Wi-Fi lifecycle initializes");
+    wifi.got_ip(port.current, "10.0.0.2", 1);
+    require(wifi.open_recovery(2) == fg::NetworkResult::Ok, "recovery AP opens before maintenance");
+    port.station_is_idle = false;
+    const auto connections = port.targets.size();
+    require(wifi.enter_maintenance(3) == fg::NetworkResult::Ok, "maintenance quiesce starts");
+    wifi.poll(2002);
+    require(wifi.status().maintenance_entering && !wifi.status().maintenance,
+            "missing disconnect keeps maintenance out of active mode before its bound");
+    wifi.poll(2003);
+    require(!wifi.status().maintenance_entering && !wifi.status().maintenance && port.targets.size() == connections + 1,
+            "missing disconnect abandons maintenance and restores the saved station");
+}
 }
 
 int main()
@@ -208,4 +286,7 @@ int main()
     test_actual_event_boundary_for_same_ssid();
     test_request_admission_before_response_and_owner_revalidation();
     test_late_ip_and_overflow_cannot_commit_candidate();
+    test_startup_fallback_is_absolute_and_retries();
+    test_maintenance_waits_for_sta_quiescence_before_becoming_active();
+    test_maintenance_quiesce_timeout_restores_saved_station();
 }

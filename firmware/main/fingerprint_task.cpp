@@ -1,5 +1,6 @@
 #include "fingerprint_task.hpp"
 #include "api_router.hpp"
+#include "config_store.hpp"
 
 #include <cstring>
 #include <memory>
@@ -93,6 +94,13 @@ public:
 
 void FingerprintTask::start()
 {
+    ConfigStore config(storage_);
+    uint32_t pulse_ms = kDefaultGatePulseMs;
+    const StoreResult pulse_result = config.load_gate_pulse_ms(&pulse_ms);
+    if (pulse_result != StoreResult::Ok && pulse_result != StoreResult::NotFound)
+        ESP_LOGW(kLogTag, "Gate pulse setting unavailable; using %lu ms", static_cast<unsigned long>(kDefaultGatePulseMs));
+    gate_.set_pulse_ms(pulse_ms);
+    gate_pulse_ms_.store(pulse_ms);
     if (gate_.initialize() != ESP_OK) ESP_LOGE(kLogTag, "Gate LED unavailable; access requests will fail inactive");
     indication_queue_ = xQueueCreate(1, sizeof(ProvisioningIndicatorState));
     command_queue_ = xQueueCreate(8, sizeof(QueuedCommand));
@@ -124,10 +132,26 @@ CommandReceipt FingerprintTask::submit(const FingerprintCommand& command)
     return xQueueSend(command_queue_, &queued, 0) == pdTRUE ? CommandReceipt{queued.id, "accepted"} : CommandReceipt{};
 }
 
+CommandReceipt FingerprintTask::set_gate_pulse(uint32_t milliseconds)
+{
+    if (!command_queue_ || !valid_gate_pulse_ms(milliseconds)) return {};
+    QueuedCommand queued = {};
+    queued.id = next_command_id_.fetch_add(1) & 0x7fffffff;
+    if (queued.id == 0) queued.id = next_command_id_.fetch_add(1) & 0x7fffffff;
+    queued.type = FingerprintCommandType::SetGatePulse;
+    queued.pulse_ms = milliseconds;
+    return xQueueSend(command_queue_, &queued, 0) == pdTRUE ? CommandReceipt{queued.id, "accepted"} : CommandReceipt{};
+}
+
 std::string FingerprintTask::snapshot_json()
 {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     return snapshot_json_;
+}
+
+std::string FingerprintTask::gate_pulse_json()
+{
+    return "{\"milliseconds\":" + std::to_string(gate_pulse_ms_.load()) + "}";
 }
 
 void FingerprintTask::publish(const FingerprintSnapshot& snapshot)
@@ -159,7 +183,7 @@ void FingerprintTask::publish(const FingerprintSnapshot& snapshot)
         separator = true;
         json += "{\"id\":" + std::to_string(receipt.id) + ",\"result\":" + json_quote(receipt.result) + "}";
     }
-    json += "]}";
+    json += "],\"gate_pulse_ms\":" + std::to_string(gate_pulse_ms_.load()) + "}";
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     snapshot_json_ = std::move(json);
 }
@@ -194,10 +218,22 @@ void FingerprintTask::run()
         bool changed = false;
         // Не более одной веб-команды за проход: очередь не вытесняет распознавание.
         if (xQueueReceive(command_queue_, &queued, 0) == pdTRUE) {
-            FingerprintCommand command{queued.type, queued.slot, queued.name, queued.role,
-                queued.type == FingerprintCommandType::Enroll ? queued.id : queued.operation_id, queued.source, queued.request_id};
-            const auto result = queued.type == FingerprintCommandType::HubOpen &&
-                hub_auth_.begin_execution(command.request_id) != HubLedgerResult::Ok ? "cancelled" : controller->command(command);
+            std::string result;
+            if (queued.type == FingerprintCommandType::SetGatePulse) {
+                ConfigStore config(storage_);
+                result = config.save_gate_pulse_ms(queued.pulse_ms) == StoreResult::Ok && gate_.set_pulse_ms(queued.pulse_ms) ? "ok" : "persistence_failed";
+                if (result == "ok") gate_pulse_ms_.store(queued.pulse_ms);
+                AuditRecord event;
+                event.type = AuditType::GatePulse;
+                event.result = result == "ok" ? AuditResultCode::Accepted : AuditResultCode::Failed;
+                event.source = AuditSource::Admin;
+                event.elapsed_ms = clock.now_ms();
+                audit_.publish(event);
+            } else {
+                FingerprintCommand command{queued.type, queued.slot, queued.name, queued.role,
+                    queued.type == FingerprintCommandType::Enroll ? queued.id : queued.operation_id, queued.source, queued.request_id};
+                result = queued.type == FingerprintCommandType::HubOpen &&
+                    hub_auth_.begin_execution(command.request_id) != HubLedgerResult::Ok ? "cancelled" : controller->command(command);
             if (queued.type == FingerprintCommandType::HubOpen) {
                 const auto outcome = result == "granted" ? HubCommandState::Granted : HubCommandState::Rejected;
                 AuditRecord event;
@@ -215,7 +251,8 @@ void FingerprintTask::run()
                     audit_.append(event);
                 }
             }
-            if (result != "ok") {
+            }
+            if (queued.type != FingerprintCommandType::SetGatePulse && result != "ok") {
                 AuditRecord event;
                 event.type = queued.type == FingerprintCommandType::Enroll ? AuditType::Enrollment : AuditType::User;
                 event.result = AuditResultCode::Failed;
