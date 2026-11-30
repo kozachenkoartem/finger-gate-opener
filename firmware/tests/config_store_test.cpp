@@ -2,6 +2,7 @@
 #include <iostream>
 
 #include "config_store.hpp"
+#include "network_settings_adapter.hpp"
 #include "door_sensor.hpp"
 #include "user_store.hpp"
 
@@ -142,6 +143,32 @@ void test_failed_recovery_cannot_overwrite_old_guard()
     require(config.load_wifi(&loaded) == fg::StoreResult::Ok && loaded.ssid == "old", "recovery is idempotent and succeeds after storage returns");
 }
 
+void test_network_settings_adapter_preserves_legacy_guard()
+{
+    FaultStore storage;
+    const std::vector<uint8_t> old_wifi{3, 8, 'o','l','d','p','a','s','s','w','o','r','d'};
+    const std::vector<uint8_t> guard{1, 1, 3, 8, 'o','l','d','p','a','s','s','w','o','r','d'};
+    storage.memory.put("wifi", {3, 8, 'n','e','w','p','a','s','s','w','o','r','d'});
+    storage.memory.put("wifi_rollback", guard);
+    fg::NetworkSettingsAdapter adapter(storage);
+    device_network::WifiCredentials loaded;
+    require(adapter.load_wifi(&loaded) == device_network::SettingsResult::Ok && loaded.ssid == "old",
+            "adapter recovers pre-existing network guard");
+    std::vector<uint8_t> bytes;
+    require(storage.memory.get("wifi", &bytes) == fg::StoreResult::Ok && bytes == old_wifi,
+            "adapter writes the exact existing Wi-Fi format");
+    require(storage.memory.get("wifi_rollback", &bytes) == fg::StoreResult::NotFound,
+            "guard is removed only after recovery");
+    storage.memory.put("wifi_rollback", {2, 0});
+    require(adapter.load_wifi(&loaded) == device_network::SettingsResult::Corrupt,
+            "corrupt guard remains distinct from missing credentials");
+    storage.failed_read = "wifi_rollback";
+    require(adapter.load_wifi(&loaded) == device_network::SettingsResult::Failed,
+            "storage failure remains distinct from missing credentials");
+    require(storage.memory.get("wifi", &bytes) == fg::StoreResult::Ok && bytes == old_wifi,
+            "adapter failure does not overwrite saved network");
+}
+
 void test_door_sensor_configuration_round_trip_and_failures()
 {
     fg::MemoryKeyValueStore storage;
@@ -199,6 +226,7 @@ int main()
     test_individual_ap_password_and_validation();
     test_wifi_commit_fault_boundaries_and_reboot();
     test_failed_recovery_cannot_overwrite_old_guard();
+    test_network_settings_adapter_preserves_legacy_guard();
     test_door_sensor_configuration_round_trip_and_failures();
     test_gate_pulse_configuration_round_trip_and_fallback();
     return EXIT_SUCCESS;

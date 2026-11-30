@@ -8,8 +8,8 @@
 namespace fg {
 
 bool should_start_provisioning(StoreResult credentials_result);
-bool valid_wifi_credentials(const WifiCredentials& credentials);
-bool valid_ap_password(const std::string& password);
+using device_network::valid_wifi_credentials;
+using device_network::valid_ap_password;
 
 class ConfigStore {
 public:

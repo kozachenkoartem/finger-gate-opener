@@ -52,9 +52,9 @@ void test_switch_failure_returns_to_old_network()
     wifi.got_ip(port.current, "10.0.0.2", 600);
     require(wifi.status().connected && wifi.status().last_trial == "failed" && wifi.status().ap_active,
             "failure is visible after restoration and AP remains usable");
-    require(wifi.status().indication == fg::ProvisioningIndication::Failed, "fast fallback cannot erase the red failure indication");
+    require(wifi.status().indication == fg::NetworkIndication::Failed, "fast fallback cannot erase the red failure indication");
     wifi.poll(1700);
-    require(wifi.status().indication == fg::ProvisioningIndication::AccessPoint, "failure flashes return to the recovery AP pulse");
+    require(wifi.status().indication == fg::NetworkIndication::AccessPoint, "failure flashes return to the recovery AP pulse");
     fg::WifiCredentials saved;
     require(fg::ConfigStore(storage).load_wifi(&saved) == fg::StoreResult::Ok && saved.ssid == "old",
             "bad candidate never replaces saved credentials");

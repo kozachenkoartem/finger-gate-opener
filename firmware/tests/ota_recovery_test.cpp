@@ -28,7 +28,8 @@ int main()
 {
     using namespace fg;
     FaultStore kv;
-    OtaJournal journal(kv);
+    OtaJournalFaultLatch boot;
+    OtaJournal journal(kv, boot);
     MemoryAuditStorage flash;
     AuditStore store(flash);
     require(store.initialize() == AuditResult::Ok, "initialize audit store");
@@ -48,10 +49,14 @@ int main()
     require(journal.load(&saved) == StoreResult::Ok, "journal retained after failure");
     kv.fail_erase = true;
     require(reconcile_ota(journal, publisher, 0x11, 0x11, OtaBootState::Valid, 3) == OtaRecoveryResult::Unavailable,
-            "journal erase failure retains the record for retry");
-    require(reconcile_ota(journal, publisher, 0x11, 0x11, OtaBootState::Valid, 4) == OtaRecoveryResult::Recorded,
-            "successful retry records and clears attempt");
-    require(journal.load(&saved) == StoreResult::NotFound, "journal cleared after durable audit");
+            "journal erase failure leaves an uncertain result");
+    require(reconcile_ota(journal, publisher, 0x11, 0x11, OtaBootState::Valid, 4) == OtaRecoveryResult::Unavailable,
+            "retry remains blocked until reboot");
+    OtaJournalFaultLatch reboot;
+    OtaJournal after_reboot(kv, reboot);
+    require(reconcile_ota(after_reboot, publisher, 0x11, 0x11, OtaBootState::Valid, 4) == OtaRecoveryResult::Recorded,
+            "reboot reconciles the surviving attempt");
+    require(after_reboot.load(&saved) == StoreResult::NotFound, "journal cleared after durable audit");
     AuditPage page;
     require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 1 &&
             page.events[0].ota && page.events[0].ota->attempt_id == 42 &&
@@ -59,8 +64,8 @@ int main()
             "confirmed outcome recorded once using the common catalog");
 
     entry.attempt_id = 43;
-    require(journal.save(entry) == StoreResult::Ok, "save second attempt");
-    require(reconcile_ota(journal, publisher, 0x10, 0x10, OtaBootState::Invalid, 5) == OtaRecoveryResult::Recorded,
+    require(after_reboot.save(entry) == StoreResult::Ok, "save second attempt");
+    require(reconcile_ota(after_reboot, publisher, 0x10, 0x10, OtaBootState::Invalid, 5) == OtaRecoveryResult::Recorded,
             "recovery outcome is recorded");
     require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 2 &&
             page.events[1].event_code == static_cast<uint16_t>(event_journal::CommonEvent::OtaRecoveryUnconfirmed) &&

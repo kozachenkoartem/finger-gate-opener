@@ -1,8 +1,8 @@
 #include "tls_identity.hpp"
+#include "auth_crypto.hpp"
 
 #include <array>
 #include <cstring>
-#include "esp_random.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/oid.h"
 #include "mbedtls/pk.h"
@@ -16,8 +16,7 @@ constexpr size_t kRecordHeader = 3;
 
 int random_bytes(void*, unsigned char* output, size_t size)
 {
-    esp_fill_random(output, size);
-    return 0;
+    return auth_crypto::random_bytes(output, size) ? 0 : -1;
 }
 }
 
@@ -62,7 +61,7 @@ bool TlsIdentity::generate(const std::string& hostname)
     std::array<unsigned char, 16> serial{};
     mbedtls_pk_init(&key);
     mbedtls_x509write_crt_init(&cert);
-    esp_fill_random(serial.data(), serial.size());
+    const bool serial_ready = auth_crypto::random_bytes(serial.data(), serial.size());
     serial[0] = (serial[0] & 0x7f) | 1;
     std::array<unsigned char, kMaxPemSize> cert_pem{};
     std::array<unsigned char, kMaxPemSize> key_pem{};
@@ -73,7 +72,7 @@ bool TlsIdentity::generate(const std::string& hostname)
     san.insert(san.end(), domain.begin(), domain.end());
     mbedtls_x509write_crt_set_version(&cert, MBEDTLS_X509_CRT_VERSION_3);
     mbedtls_x509write_crt_set_md_alg(&cert, MBEDTLS_MD_SHA256);
-    bool ok = mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) == 0;
+    bool ok = serial_ready && mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) == 0;
     if (ok) ok = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key), random_bytes, nullptr) == 0;
     if (ok) {
         mbedtls_x509write_crt_set_subject_key(&cert, &key);

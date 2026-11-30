@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "ota_network_lease.hpp"
 #include "api_router.hpp"
 #include "audit_event_format.hpp"
 #include "ota_boot_guard.hpp"
@@ -6,6 +7,7 @@
 #include "ota_target_esp.hpp"
 #include "ota_transaction.hpp"
 #include "ota_restart_safety.hpp"
+#include "ota_restart_coordinator.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -51,7 +53,6 @@ constexpr uint16_t kSseControlPort = 32769;
 constexpr uint64_t kOtaTotalTimeoutMs = 300000;
 constexpr uint64_t kOtaIdleTimeoutMs = 10000;
 constexpr uint32_t kOtaRestartStack = 4096;
-constexpr TickType_t kOtaRestartBound = pdMS_TO_TICKS(30000);
 constexpr size_t kOtaBufferSize = 4096;
 extern const unsigned char kPageStart[] asm("_binary_index_html_start");
 extern const unsigned char kPageEnd[] asm("_binary_index_html_end");
@@ -121,18 +122,6 @@ std::string session_json(const Session& session)
 {
     return "{\"csrf\":\"" + session.csrf + "\",\"password_change_required\":" +
         (session.password_change_required ? "true}" : "false}");
-}
-
-void ota_restart_task(void*)
-{
-    uint32_t command = 0;
-    const bool notified = xTaskNotifyWait(0, UINT32_MAX, &command, kOtaRestartBound) == pdTRUE;
-    if (notified && command == 2) {
-        vTaskDelete(nullptr);
-        return;
-    }
-    if (!ota_prepare_safe_restart()) ESP_LOGE(kLogTag, "Failed to force gate outputs inactive before restart");
-    esp_restart();
 }
 
 }
@@ -425,15 +414,16 @@ esp_err_t AdminServer::handle_ota_upload(httpd_req_t* request)
     }
     const auto outcome = transaction.finish();
     if (outcome != OtaTransactionResult::RestartRequired && outcome != OtaTransactionResult::RestartRequiredUncertain) {
-        xTaskNotify(restart, 2, eSetValueWithOverwrite);
+        xTaskNotify(restart, static_cast<uint32_t>(OtaRestartCommand::Cancel), eSetValueWithOverwrite);
         fingerprints_.inhibit_gate(false);
         return reject("400 Bad Request", "{\"error\":\"Firmware validation or preparation failed\"}");
     }
     lease.keep_until_restart();
+    xTaskNotify(restart, static_cast<uint32_t>(OtaRestartCommand::Finalized), eSetValueWithOverwrite);
     const auto sent = json_response(request, "202 Accepted", outcome == OtaTransactionResult::RestartRequired ?
         "{\"status\":\"restarting\",\"selection\":\"selected\"}" :
         "{\"status\":\"restarting\",\"selection\":\"unknown\"}");
-    xTaskNotify(restart, 1, eSetValueWithOverwrite);
+    xTaskNotify(restart, static_cast<uint32_t>(OtaRestartCommand::ResponseSent), eSetValueWithOverwrite);
     return sent;
 }
 
@@ -634,6 +624,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             (state_result == ESP_ERR_NOT_FOUND || (state_result == ESP_OK && state == ESP_OTA_IMG_UNDEFINED))) {
             success = esp_ota_set_boot_partition(running) == ESP_OK && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK;
         }
+        if (success) ota_boot_guard_baseline_confirmed();
         provisioning_.end_ota();
         return json_response(request, success ? "200 OK" : "503 Service Unavailable", success ?
             "{\"status\":\"baseline_ready\"}" : "{\"error\":\"Unable to confirm baseline; USB recovery may be required\"}");

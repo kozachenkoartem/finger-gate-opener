@@ -1,7 +1,5 @@
 #include "config_store.hpp"
 
-#include <algorithm>
-
 namespace fg {
 namespace {
 constexpr char kWifiKey[] = "wifi";
@@ -46,18 +44,6 @@ bool confirmed_erase(KeyValueStore& storage, const char* key)
     std::vector<uint8_t> observed;
     return storage.get(key, &observed) == StoreResult::NotFound;
 }
-}
-
-bool valid_wifi_credentials(const WifiCredentials& credentials)
-{
-    return !credentials.ssid.empty() && credentials.ssid.size() <= 32 && credentials.password.size() <= 63 &&
-        credentials.ssid.find('\0') == std::string::npos && credentials.password.find('\0') == std::string::npos;
-}
-
-bool valid_ap_password(const std::string& password)
-{
-    return password.size() >= 8 && password.size() <= 63 &&
-        std::all_of(password.begin(), password.end(), [](unsigned char c) { return c >= 0x20 && c <= 0x7e; });
 }
 
 bool should_start_provisioning(StoreResult result) { return result == StoreResult::NotFound; }

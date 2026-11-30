@@ -29,7 +29,7 @@ public:
 int main()
 {
     using namespace fg;
-    AmbiguousStore storage;
+    MemoryKeyValueStore storage;
     OtaJournal journal(storage);
     OtaJournalEntry entry;
     require(journal.load(&entry) == StoreResult::NotFound, "empty journal");
@@ -37,7 +37,7 @@ int main()
     entry.image_size = 1024;
     entry.target_subtype = 0x11;
     entry.sha256[31] = 0xa5;
-    require(journal.save(entry) == StoreResult::Ok, "ambiguous write confirmed by readback");
+    require(journal.save(entry) == StoreResult::Ok, "write persisted");
     require(ota_recovery_action(entry, 0x10, 0x10, OtaBootState::Unknown) == OtaRecoveryAction::RecordFailure,
             "prepared upload without selection is incomplete");
     require(ota_recovery_action(entry, 0x10, 0x11, OtaBootState::Unknown) == OtaRecoveryAction::Restart,
@@ -62,7 +62,23 @@ int main()
     restored.image_size = 0;
     require(journal.save(restored) == StoreResult::Corrupt, "invalid entry rejected");
     require(journal.clear() == StoreResult::Ok && journal.load(&restored) == StoreResult::NotFound,
-            "ambiguous erase confirmed by readback");
-    storage.backing.put("ota_attempt", {1, 2});
+            "erase persisted");
+    storage.put("ota_attempt", {1, 2});
     require(journal.load(&restored) == StoreResult::Corrupt, "truncated journal rejected");
+
+    AmbiguousStore uncertain;
+    OtaJournalFaultLatch boot;
+    OtaJournal first(uncertain, boot);
+    OtaJournal another(uncertain, boot);
+    require(first.save(entry) == StoreResult::Failed, "readback cannot confirm durability of failed write");
+    require(another.load(&restored) == StoreResult::Failed && another.save(entry) == StoreResult::Failed &&
+            another.clear() == StoreResult::Failed, "ambiguous write blocks all instances until reboot");
+    OtaJournalFaultLatch reboot;
+    OtaJournal after_reboot(uncertain, reboot);
+    require(after_reboot.load(&restored) == StoreResult::Ok, "reboot can observe the surviving record");
+    require(after_reboot.clear() == StoreResult::Failed, "readback cannot confirm durability of failed erase");
+    require(after_reboot.load(&restored) == StoreResult::Failed, "ambiguous erase blocks the journal until reboot");
+    OtaJournalFaultLatch second_reboot;
+    OtaJournal after_second_reboot(uncertain, second_reboot);
+    require(after_second_reboot.load(&restored) == StoreResult::NotFound, "reboot can observe surviving erase");
 }

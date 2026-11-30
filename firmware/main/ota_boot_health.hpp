@@ -1,12 +1,11 @@
 #pragma once
 
-#include <cstdint>
+#include "device_ota/boot_health.hpp"
 
 namespace fg {
+using OtaHealthDecision = device_ota::OtaHealthDecision;
 
-enum class OtaHealthDecision { Wait, Confirm, Reject };
-
-class OtaBootHealth {
+class OtaBootHealth : public device_ota::OtaBootHealth {
 public:
     static constexpr uint32_t kStorage = 1U << 0;
     static constexpr uint32_t kAudit = 1U << 1;
@@ -16,15 +15,6 @@ public:
     static constexpr uint32_t kRequired = kStorage | kAudit | kGate | kNetwork | kAdmin;
     static constexpr uint64_t kDeadlineMs = 60000;
 
-    explicit OtaBootHealth(uint64_t started_ms) : started_ms_(started_ms) {}
-    void ready(uint32_t flags) { ready_ |= flags; }
-    void fail() { failed_ = true; }
-    OtaHealthDecision evaluate(uint64_t now_ms) const;
-
-private:
-    uint64_t started_ms_;
-    uint32_t ready_ = 0;
-    bool failed_ = false;
+    explicit OtaBootHealth(uint64_t started_ms) : device_ota::OtaBootHealth(started_ms, kRequired, kDeadlineMs) {}
 };
-
 }

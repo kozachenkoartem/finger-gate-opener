@@ -1,13 +1,11 @@
 #pragma once
 
 #include <string>
+#include "device_network/settings.hpp"
 
 namespace fg {
 
-struct WifiCredentials {
-    std::string ssid;
-    std::string password;
-};
+using WifiCredentials = device_network::WifiCredentials;
 
 struct FormDecodeResult {
     WifiCredentials credentials;

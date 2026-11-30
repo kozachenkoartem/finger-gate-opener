@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fingerprint_task.hpp"
 #include "auth.hpp"
 #include "audit_events.hpp"
 #include "esp_http_server.h"

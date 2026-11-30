@@ -13,6 +13,8 @@
 #include "audit_events.hpp"
 #include "audit_store.hpp"
 #include "provisioning.hpp"
+#include "network_indicator_adapter.hpp"
+#include "auth_crypto.hpp"
 #include "nvs_storage.hpp"
 #include "http_server.hpp"
 #include "time_service.hpp"
@@ -28,6 +30,11 @@ namespace {
 constexpr char kLogTag[] = "board_check";
 constexpr int kTouchOutGpio = 3;
 constexpr uint64_t kOtaReconcileIntervalMs = 5000;
+
+void network_notification(void* context, const fg::NetworkNotification& notification)
+{
+    static_cast<fg::FingerprintTask*>(context)->set_provisioning(fg::network_indicator(notification));
+}
 
 void reconcile_ota_startup(fg::OtaJournal& journal, fg::AuditPublisher& audit)
 {
@@ -53,7 +60,7 @@ void reconcile_ota_startup(fg::OtaJournal& journal, fg::AuditPublisher& audit)
     const auto result = fg::reconcile_ota(journal, audit, running->subtype, selected->subtype, observed,
                                            static_cast<uint64_t>(esp_timer_get_time() / 1000));
     if (result == fg::OtaRecoveryResult::RestartRequired) {
-        if (!fg::ota_prepare_safe_restart()) ESP_LOGE(kLogTag, "Cannot force gate inactive before OTA restart");
+        fg::ota_prepare_safe_restart_until_ready();
         esp_restart();
     }
     if (result == fg::OtaRecoveryResult::Unavailable) ESP_LOGW(kLogTag, "OTA recovery is not yet available");
@@ -154,6 +161,10 @@ extern "C" void app_main()
     if (!safe_outputs)
         ESP_LOGE(kLogTag, "Cannot establish safe gate outputs before service initialization");
     if (!safe_outputs) fg::ota_boot_guard_fail();
+    if (!fg::auth_crypto::initialize_entropy_before_radio()) {
+        ESP_LOGE(kLogTag, "Secure random initialization failed");
+        fg::ota_boot_guard_fail();
+    }
     static fg::NvsKeyValueStore storage;
     if (storage.initialize() != fg::StoreResult::Ok) {
         ESP_LOGE(kLogTag, "NVS initialization failed; provisioning is disabled");
@@ -180,7 +191,7 @@ extern "C" void app_main()
     static fg::FingerprintTask fingerprint_task(storage, audit, hub_auth, hub_ledger);
     fg::ota_restart_bind_gate(&fingerprint_task);
     if (!fingerprint_task.start() || !safe_outputs) fg::ota_boot_guard_fail();
-    static fg::Provisioning provisioning(storage, fingerprint_task);
+    static fg::Provisioning provisioning(storage, network_notification, &fingerprint_task);
     const esp_err_t network_result = provisioning.start();
     if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {

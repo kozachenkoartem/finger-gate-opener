@@ -32,6 +32,7 @@ public:
     fg::MemoryKeyValueStore memory;
     fg::StoreResult read_result = fg::StoreResult::Ok;
     bool fail_write = false;
+    bool write_before_failure = false;
     size_t writes = 0;
 
     fg::StoreResult get(const std::string& key, std::vector<uint8_t>* value) const override
@@ -41,7 +42,11 @@ public:
     fg::StoreResult put(const std::string& key, const std::vector<uint8_t>& value) override
     {
         ++writes;
-        return fail_write ? fg::StoreResult::Failed : memory.put(key, value);
+        if (fail_write) {
+            if (write_before_failure) memory.put(key, value);
+            return fg::StoreResult::Failed;
+        }
+        return memory.put(key, value);
     }
     fg::StoreResult erase(const std::string& key) override { return memory.erase(key); }
 };
@@ -262,13 +267,15 @@ void test_storage_failures()
     }
     FaultStore initial;
     initial.fail_write = true;
-    fg::AuthService unavailable(initial);
+    device_auth::StorageFaultLatch initial_latch;
+    fg::AuthService unavailable(initial, initial_latch);
     require(unavailable.initialize() == fg::AuthResult::Unavailable, "bootstrap commit failure must fail closed");
     fg::Session output;
     require(unavailable.login("admin", "admin", 0, &output) == fg::AuthResult::Unavailable, "unpersisted defaults must never work");
 
     FaultStore store;
-    fg::AuthService auth(store);
+    device_auth::StorageFaultLatch boot_latch;
+    fg::AuthService auth(store, boot_latch);
     require(auth.initialize() == fg::AuthResult::Ok, "initialize");
     replace_default(auth);
     const auto session = login(auth, 1, kPassword);
@@ -278,10 +285,12 @@ void test_storage_failures()
     require(auth.change_password(session.token, session.csrf, "replacement that cannot persist", 2) == fg::AuthResult::Unavailable,
             "replacement commit failure must be reported");
     require(store.get("admin_auth", &after) == fg::StoreResult::Ok && before == after, "failed commit must preserve old record");
-    require(auth.authorize(session.token, "", false, false, 3) == fg::AuthResult::Ok, "failed change must preserve sessions");
-    login(auth, 4, kPassword);
-    require(auth.login("admin", "replacement that cannot persist", 4, &output) == fg::AuthResult::Unauthorized, "failed replacement must not install new in-memory verifier");
-    fg::AuthService recreated(store);
+    require(auth.authorize(session.token, "", false, false, 3) == fg::AuthResult::Unavailable, "uncertain write invalidates sessions");
+    store.fail_write = false;
+    require(auth.initialize() == fg::AuthResult::Unavailable, "uncertain write remains latched until reboot");
+    require(auth.login("admin", kPassword, 4, &output) == fg::AuthResult::Unavailable, "latched service rejects login");
+    device_auth::StorageFaultLatch reboot_latch;
+    fg::AuthService recreated(store, reboot_latch);
     require(recreated.initialize() == fg::AuthResult::Ok, "old verifier must still load");
     login(recreated, 4, kPassword);
 
@@ -302,6 +311,42 @@ void test_storage_failures()
     }
 }
 
+void test_ambiguous_persisted_write_fails_closed_until_recreation()
+{
+    FaultStore initial;
+    initial.fail_write = true;
+    initial.write_before_failure = true;
+    device_auth::StorageFaultLatch first_boot;
+    fg::AuthService first(initial, first_boot);
+    require(first.initialize() == fg::AuthResult::Unavailable, "ambiguous bootstrap fails closed");
+    initial.fail_write = false;
+    require(first.initialize() == fg::AuthResult::Unavailable, "bootstrap fault remains latched");
+    fg::AuthService second_same_boot(initial, first_boot);
+    require(second_same_boot.initialize() == fg::AuthResult::Unavailable, "new instance cannot bypass boot fault");
+    FaultStore recovered;
+    recovered.memory = initial.memory;
+    recovered.write_before_failure = true;
+    device_auth::StorageFaultLatch second_boot;
+    fg::AuthService rebooted(recovered, second_boot);
+    require(rebooted.initialize() == fg::AuthResult::Ok, "recreated service reads persisted bootstrap");
+    replace_default(rebooted);
+    const auto session = login(rebooted, 1, kPassword);
+    recovered.fail_write = true;
+    require(rebooted.change_password(session.token, session.csrf, "replacement that persisted", 2) == fg::AuthResult::Unavailable,
+            "write-then-error is unavailable");
+    recovered.fail_write = false;
+    require(rebooted.authorize(session.token, session.csrf, true, true, 3) == fg::AuthResult::Unavailable &&
+            rebooted.initialize() == fg::AuthResult::Unavailable, "ambiguous change latches and revokes sessions");
+    fg::AuthService another(recovered, second_boot);
+    require(another.initialize() == fg::AuthResult::Unavailable, "same boot cannot reinitialize after ambiguous change");
+    FaultStore final_storage;
+    final_storage.memory = recovered.memory;
+    device_auth::StorageFaultLatch third_boot;
+    fg::AuthService after_reboot(final_storage, third_boot);
+    require(after_reboot.initialize() == fg::AuthResult::Ok, "recreated service reloads actual record");
+    login(after_reboot, 4, "replacement that persisted");
+}
+
 void test_crypto_failures()
 {
     for (bool entropy : {true, false}) {
@@ -320,6 +365,10 @@ void test_crypto_failures()
     const size_t writes = store.writes;
     fg::Session output;
     fail_random = true;
+    std::string stale_token = "previous-secret";
+    require(!fg::auth_crypto::random_secret(&stale_token) && stale_token.empty(),
+            "randomness failure clears a pre-existing output token");
+    require(!fg::auth_crypto::random_secret(nullptr), "null token output is rejected");
     require(auth.login("admin", "admin", 0, &output) == fg::AuthResult::Unavailable && output.token.empty(), "session entropy failure must not mint a token");
     require(auth.change_password(session.token, session.csrf, kPassword, 0) == fg::AuthResult::Unavailable && store.writes == writes,
             "salt entropy failure must preserve verifier");
@@ -338,6 +387,26 @@ void test_crypto_failures()
     login(auth);
     require(auth.login("admin", "admin", 0, &output) == fg::AuthResult::RateLimited, "failed entropy attempts must not consume session slots");
     require(auth.authorize(session.token, "", false, true, 0) == fg::AuthResult::Ok, "crypto failures must preserve established session");
+}
+
+void test_default_boot_latch_covers_all_facades()
+{
+    FaultStore store;
+    fg::AuthService first(store);
+    fg::AuthService second(store);
+    require(first.initialize() == fg::AuthResult::Ok && second.initialize() == fg::AuthResult::Ok, "both facades initialize");
+    const auto session = login(first);
+    const auto peer_session = login(second);
+    store.fail_write = true;
+    require(first.change_password(session.token, session.csrf, "replacement-password", 1) == fg::AuthResult::Unavailable,
+            "failed write latches process context");
+    fg::Session output;
+    output.token = "stale";
+    output.csrf = "stale";
+    require(second.authorize(peer_session.token, peer_session.csrf, true, true, 2, &output) == fg::AuthResult::Unavailable &&
+            output.token.empty() && output.csrf.empty(), "other facade is denied and caller output is cleared");
+    fg::AuthService recreated(store);
+    require(recreated.initialize() == fg::AuthResult::Unavailable, "recreated facade cannot reset boot fault");
 }
 }
 
@@ -366,6 +435,8 @@ int main()
     test_expiry();
     test_rate_limiting();
     test_storage_failures();
+    test_ambiguous_persisted_write_fails_closed_until_recreation();
     test_crypto_failures();
+    test_default_boot_latch_covers_all_facades();
     return EXIT_SUCCESS;
 }

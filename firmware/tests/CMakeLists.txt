@@ -6,7 +6,12 @@ enable_testing()
 
 set(EVENT_JOURNAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/event_journal")
 set(DEVICE_TIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_time")
-if(NOT EXISTS "${EVENT_JOURNAL_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_TIME_DIR}/CMakeLists.txt")
+set(DEVICE_NETWORK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_network")
+set(DEVICE_AUTH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_auth")
+set(DEVICE_OTA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_ota")
+if(NOT EXISTS "${EVENT_JOURNAL_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_TIME_DIR}/CMakeLists.txt" OR
+   NOT EXISTS "${DEVICE_NETWORK_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_AUTH_DIR}/CMakeLists.txt" OR
+   NOT EXISTS "${DEVICE_OTA_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Shared components are missing. Run: git submodule update --init --recursive")
 endif()
 add_library(event_journal_core "${EVENT_JOURNAL_DIR}/src/store.cpp")
@@ -15,7 +20,19 @@ target_include_directories(event_journal_core PUBLIC "${EVENT_JOURNAL_DIR}/inclu
 add_library(device_time_core "${DEVICE_TIME_DIR}/src/time.cpp")
 target_compile_features(device_time_core PUBLIC cxx_std_17)
 target_include_directories(device_time_core PUBLIC "${DEVICE_TIME_DIR}/include")
-link_libraries(event_journal_core device_time_core)
+add_library(device_network_core "${DEVICE_NETWORK_DIR}/src/wifi_lifecycle.cpp" "${DEVICE_NETWORK_DIR}/src/wifi_event_gate.cpp")
+target_compile_features(device_network_core PUBLIC cxx_std_17)
+target_include_directories(device_network_core PUBLIC "${DEVICE_NETWORK_DIR}/include")
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+add_library(device_auth_core "${DEVICE_AUTH_DIR}/src/secure_random_host.cpp"
+    "${DEVICE_AUTH_DIR}/src/crypto.cpp" "${DEVICE_AUTH_DIR}/src/service.cpp")
+target_compile_features(device_auth_core PUBLIC cxx_std_17)
+target_include_directories(device_auth_core PUBLIC "${DEVICE_AUTH_DIR}/include")
+target_link_libraries(device_auth_core PUBLIC OpenSSL::Crypto)
+add_library(device_ota_core "${DEVICE_OTA_DIR}/src/transaction.cpp" "${DEVICE_OTA_DIR}/src/boot_health.cpp" "${DEVICE_OTA_DIR}/src/journal.cpp" "${DEVICE_OTA_DIR}/src/recovery.cpp")
+target_compile_features(device_ota_core PUBLIC cxx_std_17)
+target_include_directories(device_ota_core PUBLIC "${DEVICE_OTA_DIR}/include")
+link_libraries(event_journal_core device_time_core device_network_core device_auth_core device_ota_core)
 
 add_executable(r558s_protocol_test
     r558s_protocol_test.cpp
@@ -79,6 +96,11 @@ target_include_directories(indicator_test PRIVATE ../main)
 
 add_test(NAME indicator_test COMMAND indicator_test)
 
+add_executable(network_indicator_adapter_test network_indicator_adapter_test.cpp)
+target_compile_features(network_indicator_adapter_test PRIVATE cxx_std_17)
+target_include_directories(network_indicator_adapter_test PRIVATE ../main)
+add_test(NAME network_indicator_adapter_test COMMAND network_indicator_adapter_test)
+
 add_executable(gate_actuator_test gate_actuator_test.cpp ../main/gate_actuator.cpp)
 target_compile_features(gate_actuator_test PRIVATE cxx_std_17)
 target_include_directories(gate_actuator_test PRIVATE gate_actuator_fakes ../main)
@@ -101,12 +123,39 @@ target_include_directories(api_router_test PRIVATE ../main)
 target_link_libraries(api_router_test PRIVATE host_cjson)
 add_test(NAME api_router_test COMMAND api_router_test)
 
-find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+add_executable(network_provisioning_integration_test network_provisioning_integration_test.cpp
+    ../main/provisioning.cpp ../main/config_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp
+    ../main/api_router.cpp
+    "${DEVICE_NETWORK_DIR}/src/owner.cpp" "${DEVICE_NETWORK_DIR}/tests/fake_esp/fake_network.cpp")
+target_compile_features(network_provisioning_integration_test PRIVATE cxx_std_17)
+target_include_directories(network_provisioning_integration_test PRIVATE ../main network_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp")
+find_package(Threads REQUIRED)
+target_link_libraries(network_provisioning_integration_test PRIVATE host_cjson Threads::Threads)
+add_test(NAME network_provisioning_integration_test COMMAND network_provisioning_integration_test)
+
+add_library(http_host_support OBJECT ../main/door_sensor.cpp ../main/audit_store.cpp ../main/hub_auth.cpp)
+target_compile_features(http_host_support PRIVATE cxx_std_17)
+target_include_directories(http_host_support PRIVATE ../main)
+target_link_libraries(http_host_support PRIVATE event_journal_core device_time_core device_network_core device_auth_core)
+
+add_executable(http_server_integration_test http_server_integration_test.cpp ../main/http_server.cpp
+    ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
+    ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/ota_journal.cpp
+    ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/ota_restart_safety.cpp
+    ../main/sse_session_state.cpp "${DEVICE_OTA_DIR}/src/target_esp.cpp"
+    $<TARGET_OBJECTS:http_host_support>)
+target_compile_features(http_server_integration_test PRIVATE cxx_std_17)
+target_compile_definitions(http_server_integration_test PRIVATE ESP_PLATFORM)
+target_compile_options(http_server_integration_test PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(http_server_integration_test PRIVATE -Wl,--gc-sections)
+target_include_directories(http_server_integration_test PRIVATE http_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp"
+    "${DEVICE_OTA_DIR}/tests/fake_esp" ../main)
+target_link_libraries(http_server_integration_test PRIVATE host_cjson Threads::Threads OpenSSL::Crypto)
+add_test(NAME http_server_integration_test COMMAND http_server_integration_test)
 
 add_executable(auth_test
     auth_test.cpp
     ../main/auth.cpp
-    ../main/auth_crypto.cpp
     ../main/user_store.cpp
     ../main/finger_gate_model.cpp)
 
@@ -133,7 +182,6 @@ target_include_directories(fingerprint_controller_test PRIVATE ../main)
 add_test(NAME fingerprint_controller_test COMMAND fingerprint_controller_test)
 
 add_executable(wifi_state_test wifi_state_test.cpp
-    ../main/wifi_lifecycle.cpp ../main/wifi_event_gate.cpp
     ../main/config_store.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
 target_sources(wifi_state_test PRIVATE ../main/door_sensor.cpp)
 target_compile_features(wifi_state_test PRIVATE cxx_std_17)
@@ -182,7 +230,6 @@ set_tests_properties(audit_events_test event_stream_test PROPERTIES TIMEOUT 20)
 add_executable(hub_auth_test
     hub_auth_test.cpp
     ../main/hub_auth.cpp
-    ../main/auth_crypto.cpp
     ../main/user_store.cpp
     ../main/finger_gate_model.cpp)
 target_compile_features(hub_auth_test PRIVATE cxx_std_17)
@@ -190,10 +237,15 @@ target_include_directories(hub_auth_test PRIVATE ../main)
 target_link_libraries(hub_auth_test PRIVATE OpenSSL::Crypto)
 add_test(NAME hub_auth_test COMMAND hub_auth_test)
 
-add_executable(ota_transaction_test ota_transaction_test.cpp ../main/ota_transaction.cpp)
+add_executable(ota_transaction_test ota_transaction_test.cpp)
 target_compile_features(ota_transaction_test PRIVATE cxx_std_17)
 target_include_directories(ota_transaction_test PRIVATE ../main)
 add_test(NAME ota_transaction_test COMMAND ota_transaction_test)
+
+add_executable(ota_restart_coordinator_test ota_restart_coordinator_test.cpp ../main/ota_restart_coordinator.cpp)
+target_compile_features(ota_restart_coordinator_test PRIVATE cxx_std_17)
+target_include_directories(ota_restart_coordinator_test PRIVATE ../main "${DEVICE_OTA_DIR}/tests/fake_esp")
+add_test(NAME ota_restart_coordinator_test COMMAND ota_restart_coordinator_test)
 
 add_executable(ota_network_lease_test ota_network_lease_test.cpp)
 target_compile_features(ota_network_lease_test PRIVATE cxx_std_17)
@@ -212,7 +264,7 @@ target_compile_features(ota_recovery_test PRIVATE cxx_std_17)
 target_include_directories(ota_recovery_test PRIVATE ../main)
 add_test(NAME ota_recovery_test COMMAND ota_recovery_test)
 
-add_executable(ota_boot_health_test ota_boot_health_test.cpp ../main/ota_boot_health.cpp)
+add_executable(ota_boot_health_test ota_boot_health_test.cpp)
 target_compile_features(ota_boot_health_test PRIVATE cxx_std_17)
 target_include_directories(ota_boot_health_test PRIVATE ../main)
 add_test(NAME ota_boot_health_test COMMAND ota_boot_health_test)

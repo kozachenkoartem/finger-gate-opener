@@ -3,39 +3,26 @@
 #include "audit_events.hpp"
 #include "ota_journal.hpp"
 #include "ota_transaction.hpp"
-#include "event_journal/events.hpp"
-
-#include "esp_ota_ops.h"
-#include "mbedtls/sha256.h"
+#include "device_ota/target_esp.hpp"
 
 namespace fg {
-
-class EspOtaTarget final : public OtaTarget {
+class EspOtaTarget final : public OtaTarget, private device_ota::TargetAudit {
 public:
     EspOtaTarget(KeyValueStore& storage, AuditPublisher& audit);
-    ~EspOtaTarget() override;
-    bool begin(size_t size) override;
-    bool write(const void* data, size_t size) override;
-    bool finish() override;
-    size_t image_size() const override { return image_size_; }
-    void reject_image() override { record_failure(event_journal::OtaReason::SizeMismatch); }
-    void abort() override;
-    OtaSelectionPreparation prepare_selection() override;
-    bool select() override;
-
+    bool begin(size_t size) override { return target_.begin(size); }
+    bool write(const void* data, size_t size) override { return target_.write(data, size); }
+    bool finish() override { return target_.finish(); }
+    size_t image_size() const override { return target_.image_size(); }
+    void reject_image() override { target_.reject_image(); }
+    void abort() override { target_.abort(); }
+    OtaSelectionPreparation prepare_selection() override { return target_.prepare_selection(); }
+    bool select() override { return target_.select(); }
 private:
+    bool prepared(const device_ota::JournalEntry& entry, uint64_t now_ms) override;
+    bool failed(const device_ota::JournalEntry& entry, bool digest_complete,
+                device_ota::FailureReason reason, uint64_t now_ms) override;
     OtaJournal journal_;
     AuditPublisher& audit_;
-    OtaJournalEntry entry_{};
-    const esp_partition_t* target_ = nullptr;
-    esp_ota_handle_t handle_ = 0;
-    bool handle_open_ = false;
-    size_t image_size_ = 0;
-    mbedtls_sha256_context sha_;
-    bool digest_complete_ = false;
-    bool failure_recorded_ = false;
-    event_journal::OtaReason failure_reason_ = event_journal::OtaReason::Aborted;
-    void record_failure(event_journal::OtaReason reason);
+    device_ota::EspOtaTarget target_;
 };
-
 }
