@@ -5,6 +5,14 @@
 
 namespace {
 
+class TestClock final : public device_time::Clock {
+public:
+    uint64_t elapsed_ms() const override { return elapsed; }
+    int64_t utc_ms() const override { return utc; }
+    uint64_t elapsed = 100;
+    int64_t utc = 1700000000100;
+};
+
 void require(bool condition, const char* message)
 {
     if (!condition) {
@@ -68,6 +76,21 @@ void test_reboot_and_setup_failure_are_nonfatal_and_unsynchronized()
     require(!snapshot.timestamp_ms && !snapshot.last_sync_age_ms, "reboot and setup failure do not inherit UTC");
 }
 
+void test_status_json_reports_sync_and_holdover()
+{
+    TestClock clock;
+    fg::TimeService time(clock);
+    require(time.status_json() == "{\"available\":false,\"synchronized\":false,\"last_sync_age_ms\":null}",
+            "status before synchronization");
+    time.mark_synchronized_at(clock.elapsed, clock.utc);
+    require(time.status_json() == "{\"available\":true,\"synchronized\":true,\"last_sync_age_ms\":0}",
+            "zero sync age is represented numerically");
+    clock.elapsed += 1000;
+    time.mark_setup_failed();
+    require(time.status_json() == "{\"available\":false,\"synchronized\":true,\"last_sync_age_ms\":1000}",
+            "failure retains previously synchronized holdover");
+}
+
 }
 
 int main()
@@ -77,5 +100,6 @@ int main()
     test_snapshot_is_before_or_after_first_sync_without_partial_validity();
     test_wall_clock_corrections_do_not_change_monotonic_control_time();
     test_reboot_and_setup_failure_are_nonfatal_and_unsynchronized();
+    test_status_json_reports_sync_and_holdover();
     return EXIT_SUCCESS;
 }

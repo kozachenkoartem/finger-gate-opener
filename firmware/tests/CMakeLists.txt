@@ -5,13 +5,17 @@ project(finger_gate_protocol_tests LANGUAGES C CXX)
 enable_testing()
 
 set(EVENT_JOURNAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/event_journal")
-if(NOT EXISTS "${EVENT_JOURNAL_DIR}/CMakeLists.txt")
+set(DEVICE_TIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_time")
+if(NOT EXISTS "${EVENT_JOURNAL_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_TIME_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Shared components are missing. Run: git submodule update --init --recursive")
 endif()
 add_library(event_journal_core "${EVENT_JOURNAL_DIR}/src/store.cpp")
 target_compile_features(event_journal_core PUBLIC cxx_std_17)
 target_include_directories(event_journal_core PUBLIC "${EVENT_JOURNAL_DIR}/include")
-link_libraries(event_journal_core)
+add_library(device_time_core "${DEVICE_TIME_DIR}/src/time.cpp")
+target_compile_features(device_time_core PUBLIC cxx_std_17)
+target_include_directories(device_time_core PUBLIC "${DEVICE_TIME_DIR}/include")
+link_libraries(event_journal_core device_time_core)
 
 add_executable(r558s_protocol_test
     r558s_protocol_test.cpp
@@ -145,6 +149,14 @@ add_executable(time_service_test time_service_test.cpp ../main/time_service.cpp)
 target_compile_features(time_service_test PRIVATE cxx_std_17)
 target_include_directories(time_service_test PRIVATE ../main)
 add_test(NAME time_service_test COMMAND time_service_test)
+
+add_executable(time_sntp_integration_test time_sntp_integration_test.cpp
+    ../main/time_service.cpp "${DEVICE_TIME_DIR}/src/sntp_esp.cpp")
+target_compile_features(time_sntp_integration_test PRIVATE cxx_std_17)
+target_compile_definitions(time_sntp_integration_test PRIVATE ESP_PLATFORM)
+target_include_directories(time_sntp_integration_test PRIVATE ../main "${DEVICE_TIME_DIR}/tests/fake_esp")
+target_link_options(time_sntp_integration_test PRIVATE "-Wl,--wrap=gettimeofday")
+add_test(NAME time_sntp_integration_test COMMAND time_sntp_integration_test)
 
 add_executable(audit_events_test audit_events_test.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp)
 target_compile_features(audit_events_test PRIVATE cxx_std_17)

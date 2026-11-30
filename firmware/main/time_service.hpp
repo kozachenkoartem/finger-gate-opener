@@ -1,22 +1,18 @@
 #pragma once
 
-#include <cstdint>
-#include <mutex>
-#include <optional>
+#include "device_time/time.hpp"
 #include <string>
 
 namespace fg {
 
-struct TimeSnapshot {
-    uint64_t elapsed_ms = 0;
-    std::optional<int64_t> timestamp_ms;
-    std::optional<uint64_t> last_sync_age_ms;
-};
+using TimeSnapshot = device_time::Snapshot;
 
 class TimeService {
 public:
-    static constexpr char kDefaultSntpServer[] = "pool.ntp.org";
-
+    TimeService() = default;
+#ifndef ESP_PLATFORM
+    explicit TimeService(const device_time::Clock& clock) : clock_(&clock) {}
+#endif
     bool start();
     TimeSnapshot snapshot() const;
     TimeSnapshot snapshot_at(uint64_t elapsed_ms, int64_t utc_ms) const;
@@ -26,10 +22,11 @@ public:
     std::string status_json() const;
 
 private:
-    mutable std::mutex mutex_;
-    bool available_ = false;
-    bool synchronized_ = false;
-    uint64_t last_sync_elapsed_ms_ = 0;
+    device_time::TimeState& state() const;
+#ifndef ESP_PLATFORM
+    mutable device_time::TimeState state_;
+    const device_time::Clock* clock_ = nullptr;
+#endif
 };
 
 }

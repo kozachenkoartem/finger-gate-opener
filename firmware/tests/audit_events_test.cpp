@@ -86,6 +86,38 @@ void test_pre_sync_queue_record_keeps_unknown_utc_after_first_sync()
     require(!page.events.front().timestamp_ms, "drain must not assign UTC to a pre-sync occurrence");
 }
 
+class AuditTestClock final : public device_time::Clock {
+public:
+    uint64_t elapsed_ms() const override { return elapsed; }
+    int64_t utc_ms() const override { return utc; }
+    uint64_t elapsed = 100;
+    int64_t utc = 1700000000100;
+};
+
+void test_audit_captures_time_at_publication_and_keeps_explicit_time()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize time capture store");
+    AuditTestClock clock;
+    TimeService time(clock);
+    AuditPublisher publisher(store, 3, &time);
+    require(publisher.publish({}), "pre-sync event queued");
+    time.mark_synchronized_at(100, clock.utc);
+    require(publisher.publish({}), "post-sync event queued");
+    AuditRecord explicit_time;
+    explicit_time.timestamp_ms = 123;
+    require(publisher.publish(explicit_time), "explicit timestamp queued");
+    clock.elapsed = 500;
+    clock.utc += 400;
+    require(publisher.drain(3) == 3, "all time records persisted");
+    AuditPage page;
+    require(store.read_after({}, 3, &page) == AuditResult::Ok && page.events.size() == 3,
+            "time capture records read back");
+    require(!page.events[0].timestamp_ms && page.events[1].timestamp_ms == 1700000000100 &&
+            page.events[2].timestamp_ms == 123, "timestamps captured at publication, not drain");
+}
+
 void test_ota_audit_metadata_and_idempotent_retry()
 {
     MemoryAuditStorage storage;
@@ -166,6 +198,7 @@ int main()
     test_publisher_counts_store_failure_without_rejecting_local_producer();
     test_drain_limit_counts_failed_attempts();
     test_pre_sync_queue_record_keeps_unknown_utc_after_first_sync();
+    test_audit_captures_time_at_publication_and_keeps_explicit_time();
     test_ota_audit_metadata_and_idempotent_retry();
     test_ota_append_and_small_page_on_full_journal();
     test_ota_dedup_matches_legacy_and_distinguishes_event_codes();
