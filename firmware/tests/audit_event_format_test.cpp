@@ -96,6 +96,21 @@ void test_gate_pulse_event_is_distinct()
     require(audit_event_rest_json(record).find("\"event\":\"gate_pulse.accepted\"") != std::string::npos,
             "pulse setting has a distinct retained audit event");
 }
+
+void test_incomplete_ota_has_no_complete_image_digest()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize audit storage");
+    AuditRecord record;
+    record.ota = OtaAuditDetails{9, 2048, {}, false};
+    require(store.append(record) == AuditResult::Ok, "persist interrupted OTA event");
+    AuditPage page;
+    require(store.read_after({}, 1, &page) == AuditResult::Ok && page.events.size() == 1 &&
+            page.events[0].ota && !page.events[0].ota->digest_valid, "incomplete digest stays invalid after reboot storage read");
+    require(audit_event_rest_json(page.events[0]).find("\"sha256\":null") != std::string::npos,
+            "incomplete transfer cannot report a full-image SHA-256");
+}
 }
 
 int main()
@@ -104,5 +119,6 @@ int main()
     test_timestamp_is_additive_and_numeric_when_known();
     test_door_fields_include_persisted_elapsed_time();
     test_gate_pulse_event_is_distinct();
+    test_incomplete_ota_has_no_complete_image_digest();
     return EXIT_SUCCESS;
 }

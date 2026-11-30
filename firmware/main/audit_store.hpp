@@ -22,6 +22,13 @@ struct AuditCursor {
     uint64_t sequence = 0;
 };
 
+struct OtaAuditDetails {
+    uint64_t attempt_id = 0;
+    uint32_t image_size = 0;
+    std::array<uint8_t, 32> sha256{};
+    bool digest_valid = true;
+};
+
 struct AuditRecord {
     AuditType type = AuditType::Access;
     AuditResultCode result = AuditResultCode::Granted;
@@ -29,6 +36,7 @@ struct AuditRecord {
     uint16_t slot = 0;
     uint64_t elapsed_ms = 0;
     std::optional<int64_t> timestamp_ms;
+    std::optional<OtaAuditDetails> ota;
     AuditCursor id;
     std::array<char, 64> name{};
     std::array<char, 64> request_id{};
@@ -86,6 +94,8 @@ public:
 
     AuditResult initialize();
     AuditResult append(AuditRecord event);
+    AuditResult append_with_record(AuditRecord* event);
+    AuditResult contains_ota(const AuditRecord& event, bool* found);
     AuditResult read_after(AuditCursor after, size_t limit, AuditPage* page);
     AuditResult clear();
 

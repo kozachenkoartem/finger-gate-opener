@@ -230,8 +230,10 @@ NetworkResult WifiLifecycle::exit_maintenance(uint64_t now)
 {
     if (!initialized_) return NetworkResult::NotReady;
     if (maintenance_ != Maintenance::Active) return NetworkResult::Busy;
+    if (!port_.leave_ap_only()) return NetworkResult::DriverFailed;
     maintenance_ = Maintenance::None;
     status_.maintenance = false;
+    if (status_.ap_deadline_ms) status_.ap_deadline_ms = now + kApLifetimeMs;
     if (have_saved_) connect_saved(Attempt::Restore, now);
     else {
         status_.state = "ap_ready";
@@ -240,11 +242,48 @@ NetworkResult WifiLifecycle::exit_maintenance(uint64_t now)
     return NetworkResult::Ok;
 }
 
+bool WifiLifecycle::station_transition_complete() const
+{
+    return attempt_kind_ == Attempt::None;
+}
+
+void WifiLifecycle::restore_after_failed_maintenance(uint64_t now)
+{
+    if (!port_.leave_ap_only()) {
+        maintenance_deadline_ = now + 1000;
+        status_.message = "Unable to restore station mode; retrying";
+        return;
+    }
+    maintenance_ = Maintenance::None;
+    maintenance_deadline_ = 0;
+    status_.maintenance_entering = false;
+    if (status_.ap_deadline_ms) status_.ap_deadline_ms = now + kApLifetimeMs;
+    if (have_saved_) connect_saved(Attempt::Restore, now);
+    else { status_.state = "ap_ready"; status_.message = "Setup access point is ready"; }
+}
+
+void WifiLifecycle::extend_ap_deadline(uint64_t elapsed_ms)
+{
+    if (status_.ap_active && status_.ap_deadline_ms) status_.ap_deadline_ms += elapsed_ms;
+}
+
 void WifiLifecycle::poll(uint64_t now)
 {
     if (!initialized_) return;
+    if (maintenance_ == Maintenance::Restoring) {
+        if (now >= maintenance_deadline_) restore_after_failed_maintenance(now);
+        return;
+    }
     if (maintenance_ == Maintenance::Entering) {
         if (port_.station_idle()) {
+            if (!port_.enter_ap_only()) {
+                maintenance_ = Maintenance::Restoring;
+                clear_ip();
+                attempt_kind_ = Attempt::None;
+                status_.state = "maintenance_restoring";
+                restore_after_failed_maintenance(now);
+                return;
+            }
             maintenance_ = Maintenance::Active;
             maintenance_deadline_ = 0;
             clear_ip();

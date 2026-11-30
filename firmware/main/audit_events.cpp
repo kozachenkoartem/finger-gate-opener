@@ -39,13 +39,10 @@ size_t AuditPublisher::drain(size_t maximum)
             --size_;
         }
         ++attempted;
-        AuditPage committed;
-        if (store_.append(record) != AuditResult::Ok ||
-            store_.read_after({}, AuditStore::kRecordCapacity, &committed) != AuditResult::Ok || committed.events.empty()) {
+        if (store_.append_with_record(&record) != AuditResult::Ok) {
             ++failed_count_;
             continue;
         }
-        record = committed.events.back();
         ++persisted;
         deliver(record);
     }
@@ -56,13 +53,27 @@ bool AuditPublisher::append(AuditRecord record)
 {
     capture_timestamp(record);
     std::unique_lock<std::mutex> operation_lock(operation_mutex_);
-    AuditPage committed;
-    if (store_.append(record) != AuditResult::Ok ||
-        store_.read_after({}, AuditStore::kRecordCapacity, &committed) != AuditResult::Ok || committed.events.empty()) {
+    if (store_.append_with_record(&record) != AuditResult::Ok) {
         ++failed_count_;
         return false;
     }
-    deliver(committed.events.back());
+    deliver(record);
+    return true;
+}
+
+bool AuditPublisher::append_ota_once(AuditRecord record)
+{
+    if (!record.ota || !record.ota->attempt_id) return false;
+    capture_timestamp(record);
+    std::unique_lock<std::mutex> operation_lock(operation_mutex_);
+    bool found = false;
+    if (store_.contains_ota(record, &found) != AuditResult::Ok) return false;
+    if (found) return true;
+    if (store_.append_with_record(&record) != AuditResult::Ok) {
+        ++failed_count_;
+        return false;
+    }
+    deliver(record);
     return true;
 }
 

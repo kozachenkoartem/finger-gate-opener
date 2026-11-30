@@ -84,6 +84,57 @@ void test_pre_sync_queue_record_keeps_unknown_utc_after_first_sync()
     require(store.read_after({}, 1, &page) == AuditResult::Ok && page.events.size() == 1, "pre-sync event reads back");
     require(!page.events.front().timestamp_ms, "drain must not assign UTC to a pre-sync occurrence");
 }
+
+void test_ota_audit_metadata_and_idempotent_retry()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize audit store");
+    AuditPublisher publisher(store);
+    AuditRecord record;
+    record.type = AuditType::System;
+    record.result = AuditResultCode::Accepted;
+    record.source = AuditSource::Admin;
+    record.timestamp_ms = 1700000000123;
+    record.ota = OtaAuditDetails{42, 12345, {}};
+    record.ota->sha256[31] = 0xaa;
+    require(publisher.append_ota_once(record), "OTA record appended");
+    require(publisher.append_ota_once(record), "retry acknowledged");
+    AuditStore rebooted(storage);
+    require(rebooted.initialize() == AuditResult::Ok, "reopen journal");
+    AuditPage page;
+    require(rebooted.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 1,
+            "retry does not create duplicate after persistent readback");
+    require(page.events[0].ota && page.events[0].ota->attempt_id == 42 &&
+            page.events[0].ota->image_size == 12345 && page.events[0].ota->sha256[31] == 0xaa &&
+            page.events[0].timestamp_ms == record.timestamp_ms, "OTA metadata and UTC survive together");
+}
+
+void test_ota_append_and_small_page_on_full_journal()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize full journal");
+    for (size_t i = 0; i < AuditStore::kRecordCapacity; ++i) {
+        AuditRecord record;
+        record.slot = static_cast<uint16_t>(i);
+        require(store.append(record) == AuditResult::Ok, "fill journal");
+    }
+    AuditPublisher publisher(store);
+    AuditRecord ota;
+    ota.type = AuditType::System;
+    ota.result = AuditResultCode::Accepted;
+    ota.source = AuditSource::Admin;
+    ota.ota = OtaAuditDetails{99, 1234, {}};
+    require(publisher.append_ota_once(ota) && publisher.append_ota_once(ota), "rotate and deduplicate OTA record");
+    AuditPage first;
+    require(store.read_after({}, 1, &first) == AuditResult::Ok && first.events.size() == 1 && first.has_more,
+            "small page works at full capacity");
+    AuditPage all;
+    require(store.read_after({}, AuditStore::kRecordCapacity, &all) == AuditResult::Ok &&
+            all.events.size() == AuditStore::kRecordCapacity && all.events.back().ota &&
+            all.events.back().ota->attempt_id == 99, "rotation preserves capacity and OTA record");
+}
 }
 
 int main()
@@ -92,5 +143,7 @@ int main()
     test_publisher_counts_store_failure_without_rejecting_local_producer();
     test_drain_limit_counts_failed_attempts();
     test_pre_sync_queue_record_keeps_unknown_utc_after_first_sync();
+    test_ota_audit_metadata_and_idempotent_retry();
+    test_ota_append_and_small_page_on_full_journal();
     return EXIT_SUCCESS;
 }

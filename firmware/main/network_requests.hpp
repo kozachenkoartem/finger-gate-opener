@@ -61,6 +61,7 @@ public:
 
     void completed(uint32_t id, const std::string& result) { if (id == last_id_) last_result_ = result; }
     uint32_t last_id() const { return last_id_; }
+    bool pending() const { return pending_.id != 0; }
     const std::string& last_result() const { return last_result_; }
 
 private:

@@ -19,11 +19,14 @@ class FingerprintTask {
 public:
     FingerprintTask(KeyValueStore& storage, AuditPublisher& audit, HubAuth& hub_auth, HubCommandLedger& hub_ledger)
         : storage_(storage), audit_(audit), hub_auth_(hub_auth), hub_ledger_(hub_ledger) {}
-    void start();
+    bool start();
     void set_provisioning(ProvisioningIndicatorState state);
     CommandReceipt submit(const FingerprintCommand& command);
     CommandReceipt set_gate_pulse(uint32_t milliseconds);
     std::string snapshot_json();
+    void inhibit_gate(bool value) { gate_.inhibit(value); }
+    bool gate_active() { return gate_.active(); }
+    bool force_gate_inactive() { return gate_.force_inactive(); }
     std::string gate_pulse_json();
 
 private:
@@ -55,6 +58,7 @@ private:
     size_t receipt_index_ = 0;
     std::atomic<uint32_t> gate_pulse_ms_{kDefaultGatePulseMs};
     GateActuator gate_;
+    bool gate_ready_ = false;
     r558s::Driver driver_{UART_NUM_1, 2, 4, 57600};
 };
 }

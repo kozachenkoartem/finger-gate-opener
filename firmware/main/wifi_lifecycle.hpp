@@ -13,6 +13,8 @@ public:
     virtual bool close_ap() = 0;
     virtual bool connect(const WifiCredentials& credentials, uint32_t attempt) = 0;
     virtual bool disconnect() = 0;
+    virtual bool enter_ap_only() = 0;
+    virtual bool leave_ap_only() = 0;
     virtual bool station_idle() const { return true; }
     virtual bool ap_restarted_station() const { return false; }
 };
@@ -49,11 +51,13 @@ public:
     void disconnected(uint32_t attempt, uint64_t now);
     void event_loss(uint64_t now);
     void poll(uint64_t now);
+    void extend_ap_deadline(uint64_t elapsed_ms);
+    bool station_transition_complete() const;
     const WifiStatus& status() const { return status_; }
 
 private:
     enum class Attempt { None, Saved, Trial, Restore };
-    enum class Maintenance { None, Entering, Active };
+    enum class Maintenance { None, Entering, Active, Restoring };
     static constexpr auto kApLifetimeMs = uint64_t{300000};
     static constexpr auto kStartupFallbackMs = uint64_t{30000};
     static constexpr auto kAttemptMs = uint64_t{30000};
@@ -62,6 +66,7 @@ private:
     static constexpr auto kMaintenanceQuiesceMs = uint64_t{2000};
     void connect_saved(Attempt kind, uint64_t now);
     void fail_trial(uint64_t now, const char* message);
+    void restore_after_failed_maintenance(uint64_t now);
     void clear_ip();
     uint32_t next_attempt();
 

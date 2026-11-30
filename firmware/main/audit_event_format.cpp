@@ -65,12 +65,25 @@ std::string event_name(const AuditRecord& record)
 
 std::string common_json(const AuditRecord& record)
 {
+    std::string ota = "null";
+    if (record.ota) {
+        constexpr char kHex[] = "0123456789abcdef";
+        std::string digest;
+        digest.reserve(64);
+        for (const auto byte : record.ota->sha256) {
+            digest += kHex[byte >> 4];
+            digest += kHex[byte & 0x0f];
+        }
+        ota = "{\"attempt_id\":" + json_string(std::to_string(record.ota->attempt_id)) +
+            ",\"image_size\":" + std::to_string(record.ota->image_size) + ",\"sha256\":" +
+            (record.ota->digest_valid ? json_string(digest) : "null") + "}";
+    }
     return "\"id\":" + json_string(id(record)) + ",\"event\":" + json_string(event_name(record)) +
         ",\"source_name\":" + json_string(source_name(record.source)) + ",\"door_state\":" +
         json_string(door_state(record)) + ",\"elapsed_ms\":" + std::to_string(record.elapsed_ms) +
         ",\"timestamp_ms\":" + (record.timestamp_ms ? std::to_string(*record.timestamp_ms) : "null") +
         ",\"slot\":" + std::to_string(record.slot) + ",\"name\":" + json_string(text(record.name)) +
-        ",\"request_id\":" + json_string(text(record.request_id));
+        ",\"request_id\":" + json_string(text(record.request_id)) + ",\"ota\":" + ota;
 }
 
 }

@@ -127,6 +127,22 @@ void test_pulse_duration_bounds_and_active_snapshot()
     require(actuator.pulse().accepted && hardware.timer.alarm_count == 50100, "updated duration applies to the next pulse");
 }
 
+void test_restart_inhibition_preserves_active_pulse_and_blocks_new_ones()
+{
+    reset();
+    fg::GateActuator actuator;
+    require(actuator.initialize() == ESP_OK && actuator.pulse().accepted, "active pulse starts");
+    actuator.inhibit(true);
+    require(actuator.active(), "inhibition does not interrupt the active pulse");
+    require(!actuator.pulse().accepted, "inhibited gate rejects new pulse");
+    fire_alarm();
+    require(!actuator.active() && !actuator.pulse().accepted, "gate remains inhibited after alarm");
+    require(actuator.force_inactive(), "restart forces inactive levels");
+    require_inactive("restart leaves GPIO levels inactive");
+    actuator.inhibit(false);
+    require(actuator.pulse().accepted, "failed update can re-enable gate");
+}
+
 }
 
 esp_err_t gpio_set_level(gpio_num_t gpio, uint32_t level)
@@ -179,5 +195,6 @@ int main()
     test_pulse_failures_leave_outputs_inactive();
     test_timer_callback_completes_configured_pulse();
     test_pulse_duration_bounds_and_active_snapshot();
+    test_restart_inhibition_preserves_active_pulse_and_blocks_new_ones();
     return EXIT_SUCCESS;
 }

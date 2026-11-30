@@ -33,6 +33,7 @@ private:
     esp_err_t handle(httpd_req_t* request);
     esp_err_t initialize();
     esp_err_t handle_stream(httpd_req_t* request);
+    esp_err_t handle_ota_upload(httpd_req_t* request);
     void close_stream();
     void stop_servers();
     void publish(AuditType type, AuditResultCode result, AuditSource source = AuditSource::Admin);

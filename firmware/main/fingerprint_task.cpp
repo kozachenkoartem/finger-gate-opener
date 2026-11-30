@@ -1,5 +1,7 @@
 #include "fingerprint_task.hpp"
 #include "api_router.hpp"
+#include "ota_boot_guard.hpp"
+#include "ota_boot_health.hpp"
 #include "config_store.hpp"
 
 #include <cstring>
@@ -92,7 +94,7 @@ public:
 };
 }
 
-void FingerprintTask::start()
+bool FingerprintTask::start()
 {
     ConfigStore config(storage_);
     uint32_t pulse_ms = kDefaultGatePulseMs;
@@ -101,14 +103,18 @@ void FingerprintTask::start()
         ESP_LOGW(kLogTag, "Gate pulse setting unavailable; using %lu ms", static_cast<unsigned long>(kDefaultGatePulseMs));
     gate_.set_pulse_ms(pulse_ms);
     gate_pulse_ms_.store(pulse_ms);
-    if (gate_.initialize() != ESP_OK) ESP_LOGE(kLogTag, "Gate LED unavailable; access requests will fail inactive");
+    const bool gate_ready = gate_.initialize() == ESP_OK;
+    gate_ready_ = gate_ready;
+    if (!gate_ready) ESP_LOGE(kLogTag, "Gate LED unavailable; access requests will fail inactive");
     indication_queue_ = xQueueCreate(1, sizeof(ProvisioningIndicatorState));
     command_queue_ = xQueueCreate(8, sizeof(QueuedCommand));
     if (!indication_queue_ || !command_queue_ || xTaskCreate(task_entry, "fingerprint", kTaskStackBytes, this, 5, nullptr) != pdPASS) {
         ESP_LOGE(kLogTag, "Fingerprint task unavailable");
         if (command_queue_) { vQueueDelete(command_queue_); command_queue_ = nullptr; }
         if (indication_queue_) { vQueueDelete(indication_queue_); indication_queue_ = nullptr; }
+        return false;
     }
+    return gate_ready;
 }
 
 void FingerprintTask::set_provisioning(ProvisioningIndicatorState state)
@@ -200,8 +206,9 @@ void FingerprintTask::run()
     SensorAdapter sensor(driver_);
     Clock clock;
     std::unique_ptr<FingerprintController> controller(new (std::nothrow) FingerprintController(storage_, sensor, gate_, clock, audit_));
-    if (!controller) { ESP_LOGE(kLogTag, "Controller allocation failed"); return; }
+    if (!controller) { ESP_LOGE(kLogTag, "Controller allocation failed"); ota_boot_guard_fail(); return; }
     controller->initialize();
+    if (gate_ready_) ota_boot_guard_ready(OtaBootHealth::kGate);
     {
         const auto initial = controller->snapshot();
         ESP_LOGI(kLogTag, "Controller ready=%d, users=%u, quarantined=%u", initial.ready,

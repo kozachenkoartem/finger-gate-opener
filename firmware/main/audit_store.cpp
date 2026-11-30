@@ -21,6 +21,9 @@ constexpr uint16_t kTimestampExtensionVersion = 1;
 constexpr size_t kTimestampExtensionVersionOffset = AuditStore::kTimestampExtensionOffset + sizeof(uint32_t);
 constexpr size_t kTimestampExtensionValidityOffset = kTimestampExtensionVersionOffset + sizeof(uint16_t);
 constexpr size_t kTimestampExtensionValueOffset = AuditStore::kTimestampExtensionOffset + 8;
+constexpr size_t kOtaExtensionOffset = 176;
+constexpr uint32_t kOtaExtensionMagic = 0x41544f46;
+constexpr uint16_t kOtaExtensionVersion = 1;
 constexpr uint64_t kSequenceReservation = 64;
 std::mutex g_lock;
 
@@ -64,7 +67,7 @@ struct AuditStore::Metadata {
 };
 
 struct AuditStore::StoredRecord {
-    AuditRecord record;
+    uint64_t sequence = 0;
     size_t offset = 0;
 };
 
@@ -204,6 +207,7 @@ AuditResult AuditStore::load_records(std::vector<StoredRecord>* records) const
     records->clear();
     std::array<uint8_t, kRecordSize> bytes{};
     const size_t slots = (kRecordSectors + 1) * (kSectorSize / kRecordSize);
+    records->reserve(slots);
     for (size_t slot = 0; slot < slots; ++slot) {
         const size_t offset = kDataOffset + slot * kRecordSize;
         const AuditResult result = storage_.read(offset, bytes.data(), bytes.size());
@@ -211,27 +215,15 @@ AuditResult AuditStore::load_records(std::vector<StoredRecord>* records) const
         if (erased(bytes.data(), bytes.size()) || get<uint32_t>(bytes.data(), 0) != kRecordMagic ||
             get<uint16_t>(bytes.data(), 4) != kFormatVersion ||
             get<uint32_t>(bytes.data(), kRecordCrcOffset) != crc32(bytes.data(), kRecordCrcOffset)) continue;
-        AuditRecord record{};
-        record.type = static_cast<AuditType>(bytes[6]);
-        record.result = static_cast<AuditResultCode>(bytes[7]);
-        record.source = static_cast<AuditSource>(bytes[8]);
-        record.slot = get<uint16_t>(bytes.data(), 10);
-        record.id.epoch = get<uint32_t>(bytes.data(), 12);
-        record.id.sequence = get<uint64_t>(bytes.data(), 16);
-        record.elapsed_ms = get<uint64_t>(bytes.data(), 24);
-        if (get<uint32_t>(bytes.data(), kTimestampExtensionOffset) == kTimestampExtensionMagic &&
-            get<uint16_t>(bytes.data(), kTimestampExtensionVersionOffset) == kTimestampExtensionVersion &&
-            bytes[kTimestampExtensionValidityOffset] == 1)
-            record.timestamp_ms = static_cast<int64_t>(get<uint64_t>(bytes.data(), kTimestampExtensionValueOffset));
-        std::memcpy(record.name.data(), bytes.data() + 32, record.name.size());
-        std::memcpy(record.request_id.data(), bytes.data() + 96, record.request_id.size());
-        if (record.id.epoch == epoch_ && record.id.sequence != 0) records->push_back({record, offset});
+        const auto epoch = get<uint32_t>(bytes.data(), 12);
+        const auto sequence = get<uint64_t>(bytes.data(), 16);
+        if (epoch == epoch_ && sequence != 0) records->push_back({sequence, offset});
     }
     std::sort(records->begin(), records->end(), [](const StoredRecord& left, const StoredRecord& right) {
-        return left.record.id.sequence < right.record.id.sequence;
+        return left.sequence < right.sequence;
     });
     records->erase(std::unique(records->begin(), records->end(), [](const StoredRecord& left, const StoredRecord& right) {
-        return left.record.id.sequence == right.record.id.sequence;
+        return left.sequence == right.sequence;
     }), records->end());
     if (records->size() > kRecordCapacity) records->erase(records->begin(), records->end() - kRecordCapacity);
     return AuditResult::Ok;
@@ -258,30 +250,67 @@ AuditResult AuditStore::write_record(size_t offset, const AuditRecord& record)
         bytes[kTimestampExtensionValidityOffset] = 1;
         put<uint64_t>(bytes.data(), kTimestampExtensionValueOffset, static_cast<uint64_t>(*record.timestamp_ms));
     }
+    if (record.ota) {
+        put<uint32_t>(bytes.data(), kOtaExtensionOffset, kOtaExtensionMagic);
+        put<uint16_t>(bytes.data(), kOtaExtensionOffset + 4, kOtaExtensionVersion);
+        bytes[kOtaExtensionOffset + 6] = record.ota->digest_valid ? 1 : 0;
+        put<uint64_t>(bytes.data(), kOtaExtensionOffset + 8, record.ota->attempt_id);
+        put<uint32_t>(bytes.data(), kOtaExtensionOffset + 16, record.ota->image_size);
+        std::memcpy(bytes.data() + kOtaExtensionOffset + 20, record.ota->sha256.data(), record.ota->sha256.size());
+    }
     put<uint32_t>(bytes.data(), kRecordCrcOffset, crc32(bytes.data(), kRecordCrcOffset));
     return storage_.write(offset, bytes.data(), bytes.size());
 }
 
 AuditResult AuditStore::append(AuditRecord event)
 {
+    return append_with_record(&event);
+}
+
+AuditResult AuditStore::contains_ota(const AuditRecord& event, bool* found)
+{
     std::lock_guard<std::mutex> guard(g_lock);
-    if (!initialized_ || clearing_) return AuditResult::Unavailable;
+    if (!initialized_ || clearing_ || !event.ota || !found) return AuditResult::Invalid;
+    *found = false;
+    std::array<uint8_t, kRecordSize> bytes{};
+    const size_t slots = (kRecordSectors + 1) * (kSectorSize / kRecordSize);
+    for (size_t slot = 0; slot < slots; ++slot) {
+        const auto result = storage_.read(kDataOffset + slot * kRecordSize, bytes.data(), bytes.size());
+        if (result != AuditResult::Ok) return result;
+        if (get<uint32_t>(bytes.data(), 0) != kRecordMagic || get<uint16_t>(bytes.data(), 4) != kFormatVersion ||
+            get<uint32_t>(bytes.data(), kRecordCrcOffset) != crc32(bytes.data(), kRecordCrcOffset) ||
+            get<uint32_t>(bytes.data(), 12) != epoch_ || bytes[6] != static_cast<uint8_t>(event.type) ||
+            bytes[7] != static_cast<uint8_t>(event.result) || bytes[8] != static_cast<uint8_t>(event.source) ||
+            get<uint32_t>(bytes.data(), kOtaExtensionOffset) != kOtaExtensionMagic ||
+            get<uint16_t>(bytes.data(), kOtaExtensionOffset + 4) != kOtaExtensionVersion) continue;
+        if (get<uint64_t>(bytes.data(), kOtaExtensionOffset + 8) == event.ota->attempt_id) {
+            *found = true;
+            return AuditResult::Ok;
+        }
+    }
+    return AuditResult::Ok;
+}
+
+AuditResult AuditStore::append_with_record(AuditRecord* event)
+{
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (!initialized_ || clearing_ || !event) return AuditResult::Unavailable;
     if (next_sequence_ >= reserved_next_) {
         const AuditResult result = write_metadata(false, epoch_, next_sequence_ + kSequenceReservation);
         if (result != AuditResult::Ok) return result;
     }
-    event.id = {epoch_, next_sequence_++};
+    event->id = {epoch_, next_sequence_++};
+    const size_t slots = (kRecordSectors + 1) * (kSectorSize / kRecordSize);
     std::vector<StoredRecord> records;
     AuditResult result = load_records(&records);
     if (result != AuditResult::Ok) return result;
     if (records.size() < kRecordCapacity) {
         std::array<uint8_t, kRecordSize> bytes{};
-        const size_t slots = (kRecordSectors + 1) * (kSectorSize / kRecordSize);
         for (size_t slot = 0; slot < slots; ++slot) {
             const size_t offset = kDataOffset + slot * kRecordSize;
             result = storage_.read(offset, bytes.data(), bytes.size());
             if (result != AuditResult::Ok) return result;
-            if (erased(bytes.data(), bytes.size())) return write_record(offset, event);
+            if (erased(bytes.data(), bytes.size())) return write_record(offset, *event);
         }
         return AuditResult::Unavailable;
     }
@@ -323,13 +352,16 @@ AuditResult AuditStore::append(AuditRecord event)
     const size_t recovered_oldest_sector = (records.front().offset - kDataOffset) / kSectorSize;
     size_t destination = kDataOffset + spare_sector * kSectorSize;
     for (const StoredRecord& record : records) {
-        if ((record.offset - kDataOffset) / kSectorSize == recovered_oldest_sector && record.record.id.sequence != records.front().record.id.sequence) {
-            result = write_record(destination, record.record);
+        if ((record.offset - kDataOffset) / kSectorSize == recovered_oldest_sector && record.sequence != records.front().sequence) {
+            std::array<uint8_t, kRecordSize> bytes{};
+            result = storage_.read(record.offset, bytes.data(), bytes.size());
+            if (result != AuditResult::Ok) return result;
+            result = storage_.write(destination, bytes.data(), bytes.size());
             if (result != AuditResult::Ok) return result;
             destination += kRecordSize;
         }
     }
-    result = write_record(destination, event);
+    result = write_record(destination, *event);
     if (result != AuditResult::Ok) return result;
     return storage_.erase(kDataOffset + recovered_oldest_sector * kSectorSize, kSectorSize);
 }
@@ -343,19 +375,51 @@ AuditResult AuditStore::read_after(AuditCursor after, size_t limit, AuditPage* p
     const AuditResult result = load_records(&records);
     if (result != AuditResult::Ok) return result;
     if (after.sequence != 0) {
-        if (records.empty() || after.sequence > records.back().record.id.sequence || after.sequence < records.front().record.id.sequence) return AuditResult::Invalid;
+        if (records.empty() || after.sequence > records.back().sequence || after.sequence < records.front().sequence) return AuditResult::Invalid;
     }
     page->events.clear();
+    const auto first = std::upper_bound(records.begin(), records.end(), after.sequence,
+        [](uint64_t sequence, const StoredRecord& record) { return sequence < record.sequence; });
+    const size_t available = static_cast<size_t>(records.end() - first);
+    page->events.reserve(std::min(limit, available));
     page->next_after = after;
     page->has_more = false;
-    for (const StoredRecord& stored : records) {
-        if (stored.record.id.sequence <= after.sequence) continue;
+    for (auto it = first; it != records.end(); ++it) {
         if (page->events.size() == limit) {
             page->has_more = true;
             break;
         }
-        page->events.push_back(stored.record);
-        page->next_after = stored.record.id;
+        std::array<uint8_t, kRecordSize> bytes{};
+        const auto read = storage_.read(it->offset, bytes.data(), bytes.size());
+        if (read != AuditResult::Ok) return read;
+        if (get<uint32_t>(bytes.data(), 0) != kRecordMagic || get<uint16_t>(bytes.data(), 4) != kFormatVersion ||
+            get<uint32_t>(bytes.data(), kRecordCrcOffset) != crc32(bytes.data(), kRecordCrcOffset) ||
+            get<uint32_t>(bytes.data(), 12) != epoch_ || get<uint64_t>(bytes.data(), 16) != it->sequence)
+            return AuditResult::Corrupt;
+        AuditRecord record{};
+        record.type = static_cast<AuditType>(bytes[6]);
+        record.result = static_cast<AuditResultCode>(bytes[7]);
+        record.source = static_cast<AuditSource>(bytes[8]);
+        record.slot = get<uint16_t>(bytes.data(), 10);
+        record.id = {epoch_, it->sequence};
+        record.elapsed_ms = get<uint64_t>(bytes.data(), 24);
+        if (get<uint32_t>(bytes.data(), kTimestampExtensionOffset) == kTimestampExtensionMagic &&
+            get<uint16_t>(bytes.data(), kTimestampExtensionVersionOffset) == kTimestampExtensionVersion &&
+            bytes[kTimestampExtensionValidityOffset] == 1)
+            record.timestamp_ms = static_cast<int64_t>(get<uint64_t>(bytes.data(), kTimestampExtensionValueOffset));
+        if (get<uint32_t>(bytes.data(), kOtaExtensionOffset) == kOtaExtensionMagic &&
+            get<uint16_t>(bytes.data(), kOtaExtensionOffset + 4) == kOtaExtensionVersion) {
+            OtaAuditDetails details;
+            details.attempt_id = get<uint64_t>(bytes.data(), kOtaExtensionOffset + 8);
+            details.image_size = get<uint32_t>(bytes.data(), kOtaExtensionOffset + 16);
+            details.digest_valid = bytes[kOtaExtensionOffset + 6] == 1;
+            std::memcpy(details.sha256.data(), bytes.data() + kOtaExtensionOffset + 20, details.sha256.size());
+            if (details.attempt_id && details.image_size) record.ota = details;
+        }
+        std::memcpy(record.name.data(), bytes.data() + 32, record.name.size());
+        std::memcpy(record.request_id.data(), bytes.data() + 96, record.request_id.size());
+        page->events.push_back(record);
+        page->next_after = record.id;
     }
     return AuditResult::Ok;
 }

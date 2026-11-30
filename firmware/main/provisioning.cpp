@@ -10,12 +10,15 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "lwip/ip4_addr.h"
+#include "freertos/task.h"
 
 namespace fg {
 namespace {
 constexpr char kLogTag[] = "provisioning";
 constexpr uint64_t kDisconnectWaitMs = 2000;
 constexpr uint64_t kSnapshotIntervalMs = 200;
+constexpr uint64_t kOtaLeaseWaitMs = 2000;
+constexpr uint32_t kOtaLeasePollMs = 10;
 uint64_t now_ms() { return esp_timer_get_time() / 1000; }
 
 const char* result_name(NetworkResult result)
@@ -154,6 +157,20 @@ bool Provisioning::disconnect()
     return result == ESP_OK || result == ESP_ERR_WIFI_NOT_CONNECT;
 }
 
+bool Provisioning::enter_ap_only()
+{
+    start_pending_ = false;
+    link_.invalidate();
+    if (esp_wifi_set_mode(WIFI_MODE_AP) != ESP_OK) return false;
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    return esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_AP;
+}
+
+bool Provisioning::leave_ap_only()
+{
+    return esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK;
+}
+
 void Provisioning::service_link(uint64_t now)
 {
     if (start_pending_ && link_.disconnecting() && now >= disconnect_deadline_) {
@@ -203,9 +220,56 @@ bool Provisioning::ap_active()
     return cached_.ap_active;
 }
 
+bool Provisioning::begin_ota()
+{
+    uint32_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ota_reconciliation_ || network_command_running_ || requests_.pending()) return false;
+        id = ota_lease_.request();
+    }
+    if (!id) return false;
+    const auto deadline = now_ms() + kOtaLeaseWaitMs;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto result = ota_lease_.result(id);
+            if (result == OtaNetworkLease::Result::Granted) { ota_lease_id_ = id; return true; }
+            if (result != OtaNetworkLease::Result::Pending || now_ms() >= deadline) {
+                ota_lease_.cancel(id);
+                return false;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(kOtaLeasePollMs));
+    }
+}
+
+bool Provisioning::begin_ota_reconciliation()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ota_lease_.busy() || ota_reconciliation_) return false;
+    ota_reconciliation_ = true;
+    return true;
+}
+
+void Provisioning::end_ota_reconciliation()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    ota_reconciliation_ = false;
+}
+
+void Provisioning::end_ota()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ota_lease_.granted()) ota_paused_ms_ += now_ms() - ota_lease_started_;
+    ota_lease_.release(ota_lease_id_);
+    ota_lease_id_ = 0;
+}
+
 uint32_t Provisioning::reserve(NetworkOperation operation, const WifiCredentials& credentials, const std::string& password)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (ota_lease_.busy() || network_command_running_) return 0;
     return requests_.reserve(operation, credentials, password, cached_);
 }
 
@@ -231,7 +295,8 @@ void Provisioning::publish()
         ",\"ap_remaining_ms\":" + std::to_string(status.ap_deadline_ms > now ? status.ap_deadline_ms - now : 0);
     std::lock_guard<std::mutex> lock(mutex_);
     cached_ = status;
-    snapshot_ = json + ",\"network_command\":{\"id\":" + std::to_string(requests_.last_id()) +
+    snapshot_ = json + ",\"ota_restoring\":false" +
+        ",\"network_command\":{\"id\":" + std::to_string(requests_.last_id()) +
         ",\"result\":" + json_quote(requests_.last_result()) + "}}";
 }
 
@@ -260,6 +325,25 @@ void Provisioning::process_event(const Event& event)
 
 void Provisioning::poll()
 {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ota_paused_ms_) { lifecycle_.extend_ap_deadline(ota_paused_ms_); ota_paused_ms_ = 0; }
+        const auto& status = lifecycle_.status();
+        const bool was_granted = ota_lease_.granted();
+        OtaNetworkLease::Conditions conditions;
+        conditions.radio_stopped = !radio_running_;
+        conditions.station_transition = start_pending_ || !lifecycle_.station_transition_complete();
+        conditions.station_disconnecting = !status.connected && !station_idle_;
+        conditions.events_pending = event_overflow_.load() || uxQueueMessagesWaiting(events_) != 0;
+        conditions.trial = status.trial;
+        conditions.ap_closing = status.ap_closing;
+        conditions.maintenance_entering = status.maintenance_entering;
+        conditions.command_pending = network_command_running_ || requests_.pending();
+        conditions.reconciliation = ota_reconciliation_;
+        ota_lease_.owner_decide(conditions);
+        if (!was_granted && ota_lease_.granted()) ota_lease_started_ = now_ms();
+        if (ota_lease_.granted()) return;
+    }
     if (event_overflow_.exchange(false)) {
         Event dropped;
         while (xQueueReceive(events_, &dropped, 0) == pdTRUE) {}
@@ -282,7 +366,7 @@ void Provisioning::poll()
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto ready = requests_.take(now_ms());
-        if (ready) command = *ready;
+        if (ready) { command = *ready; network_command_running_ = true; }
     }
     if (command.id) {
         NetworkResult result = NetworkResult::Invalid;
@@ -295,6 +379,7 @@ void Provisioning::poll()
         case NetworkOperation::MaintenanceStop: result = lifecycle_.exit_maintenance(now_ms()); break;
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        network_command_running_ = false;
         if (command.operation == NetworkOperation::MaintenanceStart && result == NetworkResult::Ok) {
             maintenance_start_id_ = command.id;
             requests_.completed(command.id, "quiescing");

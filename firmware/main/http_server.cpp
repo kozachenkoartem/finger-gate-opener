@@ -1,6 +1,11 @@
 #include "http_server.hpp"
 #include "api_router.hpp"
 #include "audit_event_format.hpp"
+#include "ota_boot_guard.hpp"
+#include "ota_boot_health.hpp"
+#include "ota_target_esp.hpp"
+#include "ota_transaction.hpp"
+#include "ota_restart_safety.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -13,6 +18,8 @@
 #include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
+#include "esp_app_desc.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
@@ -41,6 +48,11 @@ constexpr TickType_t kSseSenderWakePeriod = pdMS_TO_TICKS(1000);
 constexpr uint16_t kSsePort = 8443;
 constexpr uint16_t kAdminControlPort = 32768;
 constexpr uint16_t kSseControlPort = 32769;
+constexpr uint64_t kOtaTotalTimeoutMs = 300000;
+constexpr uint64_t kOtaIdleTimeoutMs = 10000;
+constexpr uint32_t kOtaRestartStack = 4096;
+constexpr TickType_t kOtaRestartBound = pdMS_TO_TICKS(30000);
+constexpr size_t kOtaBufferSize = 4096;
 extern const unsigned char kPageStart[] asm("_binary_index_html_start");
 extern const unsigned char kPageEnd[] asm("_binary_index_html_end");
 
@@ -111,6 +123,18 @@ std::string session_json(const Session& session)
         (session.password_change_required ? "true}" : "false}");
 }
 
+void ota_restart_task(void*)
+{
+    uint32_t command = 0;
+    const bool notified = xTaskNotifyWait(0, UINT32_MAX, &command, kOtaRestartBound) == pdTRUE;
+    if (notified && command == 2) {
+        vTaskDelete(nullptr);
+        return;
+    }
+    if (!ota_prepare_safe_restart()) ESP_LOGE(kLogTag, "Failed to force gate outputs inactive before restart");
+    esp_restart();
+}
+
 }
 
 struct SseWakeTarget {
@@ -152,13 +176,17 @@ void AdminServer::start()
 {
     if (xTaskCreate(task_entry, "admin_init", kServerStartupStack, this, 2, nullptr) != pdPASS) {
         ESP_LOGE(kLogTag, "Cannot create HTTPS startup task");
+        ota_boot_guard_fail();
     }
 }
 
 void AdminServer::task_entry(void* context)
 {
     auto* server = static_cast<AdminServer*>(context);
-    if (server->initialize() != ESP_OK) ESP_LOGE(kLogTag, "HTTPS unavailable; fingerprint task remains active");
+    if (server->initialize() != ESP_OK) {
+        ESP_LOGE(kLogTag, "HTTPS unavailable; fingerprint task remains active");
+        ota_boot_guard_fail();
+    }
     vTaskDelete(nullptr);
 }
 
@@ -168,9 +196,10 @@ esp_err_t AdminServer::initialize()
     stopping_.store(false);
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.httpd.ctrl_port = kAdminControlPort;
-    config.httpd.max_uri_handlers = 30;
+    config.httpd.max_uri_handlers = 33;
     config.httpd.max_open_sockets = 2;
     config.httpd.send_wait_timeout = 1;
+    config.httpd.recv_wait_timeout = 1;
     config.httpd.max_resp_headers = 12;
     config.httpd.stack_size = 12288;
     config.tls_handshake_timeout_ms = 5000;
@@ -189,7 +218,9 @@ esp_err_t AdminServer::initialize()
                                 {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST},
                                {"/api/door-sensor", HTTP_POST}, {"/api/gate-pulse", HTTP_GET},
                                {"/api/gate-pulse", HTTP_POST}, {"/api/maintenance", HTTP_GET},
-                               {"/api/maintenance", HTTP_POST}, {"/api/maintenance", HTTP_DELETE}}) {
+                               {"/api/maintenance", HTTP_POST}, {"/api/maintenance", HTTP_DELETE},
+                               {"/api/ota/upload", HTTP_POST}, {"/api/ota", HTTP_GET},
+                               {"/api/ota/baseline", HTTP_POST}}) {
         const httpd_uri_t uri = {.uri = route.uri, .method = route.method, .handler = handler, .user_ctx = this};
         const esp_err_t result = httpd_register_uri_handler(server_, &uri);
         if (result != ESP_OK) { httpd_ssl_stop(server_); server_ = nullptr; return result; }
@@ -202,6 +233,7 @@ esp_err_t AdminServer::initialize()
         const esp_err_t result = httpd_register_uri_handler(server_, &uri);
         if (result != ESP_OK) { httpd_ssl_stop(server_); server_ = nullptr; return result; }
     }
+    ota_boot_guard_ready(OtaBootHealth::kAdmin);
     httpd_ssl_config_t sse_config = HTTPD_SSL_CONFIG_DEFAULT();
     sse_config.httpd.ctrl_port = kSseControlPort;
     sse_config.port_secure = kSsePort;
@@ -345,6 +377,66 @@ esp_err_t AdminServer::handle_stream(httpd_req_t* request)
     return session->write_failed() ? ESP_FAIL : terminal_result;
 }
 
+esp_err_t AdminServer::handle_ota_upload(httpd_req_t* request)
+{
+    const auto reject = [request](const char* status, const char* message) {
+        httpd_resp_set_hdr(request, "Connection", "close");
+        json_response(request, status, message);
+        return ESP_FAIL;
+    };
+    if (ota_boot_guard_pending())
+        return reject("403 Forbidden", "{\"error\":\"OTA requires validated firmware\"}");
+    if (header(request, "Content-Type") != "application/octet-stream" ||
+        !header(request, "Transfer-Encoding").empty() || request->content_len <= 0 ||
+        static_cast<size_t>(request->content_len) > OtaTransaction::kMaximumSize)
+        return reject("400 Bad Request", "{\"error\":\"Expected a bounded raw firmware image\"}");
+    if (!provisioning_.begin_ota())
+        return reject("409 Conflict", "{\"error\":\"Network transition or OTA operation in progress\"}");
+
+    OtaLeaseGuard lease([this] { provisioning_.end_ota(); });
+
+    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[kOtaBufferSize]);
+    EspOtaTarget target(storage_, audit_);
+    OtaTransaction transaction(target);
+    if (!buffer || transaction.begin(request->content_len) != OtaTransactionResult::Ok) {
+        return reject("503 Service Unavailable", "{\"error\":\"OTA storage unavailable\"}");
+    }
+    const uint64_t started = now_ms();
+    uint64_t last_progress = started;
+    while (transaction.received() < static_cast<size_t>(request->content_len)) {
+        const auto now = now_ms();
+        if (now - started >= kOtaTotalTimeoutMs || now - last_progress >= kOtaIdleTimeoutMs) {
+            return reject("408 Request Timeout", "{\"error\":\"OTA upload timed out\"}");
+        }
+        const auto remaining = static_cast<size_t>(request->content_len) - transaction.received();
+        const int received = httpd_req_recv(request, reinterpret_cast<char*>(buffer.get()), std::min(remaining, kOtaBufferSize));
+        if (received == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (received <= 0 || transaction.write(buffer.get(), static_cast<size_t>(received)) != OtaTransactionResult::Ok) {
+            return ESP_FAIL;
+        }
+        last_progress = now_ms();
+    }
+
+    TaskHandle_t restart = nullptr;
+    fingerprints_.inhibit_gate(true);
+    if (xTaskCreate(ota_restart_task, "ota_restart", kOtaRestartStack, nullptr, 4, &restart) != pdPASS) {
+        fingerprints_.inhibit_gate(false);
+        return reject("503 Service Unavailable", "{\"error\":\"Restart coordinator unavailable\"}");
+    }
+    const auto outcome = transaction.finish();
+    if (outcome != OtaTransactionResult::RestartRequired && outcome != OtaTransactionResult::RestartRequiredUncertain) {
+        xTaskNotify(restart, 2, eSetValueWithOverwrite);
+        fingerprints_.inhibit_gate(false);
+        return reject("400 Bad Request", "{\"error\":\"Firmware validation or preparation failed\"}");
+    }
+    lease.keep_until_restart();
+    const auto sent = json_response(request, "202 Accepted", outcome == OtaTransactionResult::RestartRequired ?
+        "{\"status\":\"restarting\",\"selection\":\"selected\"}" :
+        "{\"status\":\"restarting\",\"selection\":\"unknown\"}");
+    xTaskNotify(restart, 1, eSetValueWithOverwrite);
+    return sent;
+}
+
 esp_err_t AdminServer::handle(httpd_req_t* request)
 {
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
@@ -393,6 +485,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             return auth_response(request, access);
         }
     }
+    if (path == "/api/ota/upload") return handle_ota_upload(request);
     std::map<std::string, std::string> fields;
     if (mutation && request->method == HTTP_POST) {
         if (request->content_len <= 0 || request->content_len > kMaxAdminBody) {
@@ -529,6 +622,40 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         return json_response(request, "200 OK", session_json(session));
     }
     if (path == "/api/session") return json_response(request, "200 OK", session_json(session));
+    if (path == "/api/ota/baseline") {
+        if (!ota_boot_guard_baseline_ready() || !provisioning_.begin_ota())
+            return json_response(request, "403 Forbidden", "{\"error\":\"Healthy firmware and stable network required\"}");
+        const auto* running = esp_ota_get_running_partition();
+        const auto* selected = esp_ota_get_boot_partition();
+        esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+        const auto state_result = running ? esp_ota_get_state_partition(running, &state) : ESP_FAIL;
+        bool success = state_result == ESP_OK && state == ESP_OTA_IMG_VALID;
+        if (!success && running && selected && running == selected &&
+            (state_result == ESP_ERR_NOT_FOUND || (state_result == ESP_OK && state == ESP_OTA_IMG_UNDEFINED))) {
+            success = esp_ota_set_boot_partition(running) == ESP_OK && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK;
+        }
+        provisioning_.end_ota();
+        return json_response(request, success ? "200 OK" : "503 Service Unavailable", success ?
+            "{\"status\":\"baseline_ready\"}" : "{\"error\":\"Unable to confirm baseline; USB recovery may be required\"}");
+    }
+    if (path == "/api/ota") {
+        OtaJournal journal(storage_);
+        OtaJournalEntry entry;
+        const auto result = journal.load(&entry);
+        const auto* running = esp_ota_get_running_partition();
+        const auto* selected = esp_ota_get_boot_partition();
+        const auto* app = esp_app_get_description();
+        esp_ota_img_states_t running_state = ESP_OTA_IMG_UNDEFINED;
+        const bool baseline = running && esp_ota_get_state_partition(running, &running_state) == ESP_OK &&
+            running_state == ESP_OTA_IMG_VALID;
+        const std::string status = result == StoreResult::NotFound ? "idle" : result == StoreResult::Ok ? "reconciling" : "unavailable";
+        return json_response(request, "200 OK", "{\"status\":" + json_quote(status) +
+            ",\"version\":" + json_quote(app ? app->version : "unknown") +
+            ",\"running\":" + json_quote(running ? running->label : "unknown") +
+            ",\"selected\":" + json_quote(selected ? selected->label : "unknown") +
+            ",\"baseline_ready\":" + (baseline ? "true" : "false") +
+            ",\"pending_verification\":" + (ota_boot_guard_pending() ? "true}" : "false}"));
+    }
     if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_));
     if (path == "/api/maintenance" && request->method == HTTP_GET)
         return json_response(request, "200 OK", provisioning_.maintenance_json());

@@ -29,6 +29,7 @@ public:
 
     bool publish(AuditRecord record);
     bool append(AuditRecord record);
+    bool append_ota_once(AuditRecord record);
     size_t drain(size_t maximum);
     bool subscribe(const std::shared_ptr<AuditSubscriber>& subscriber);
     EventStreamResult subscribe_after(const std::shared_ptr<AuditSubscriber>& subscriber, AuditCursor after, AuditPage* replay);

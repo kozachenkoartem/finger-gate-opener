@@ -5,6 +5,7 @@
 <title>Finger Gate</title>
 <style>
 body{font:16px system-ui;max-width:650px;margin:40px auto;padding:0 20px;background:#101927;color:#e5eefb}section{border:1px solid #34455e;border-radius:12px;padding:20px;margin:20px 0}label{display:block;margin:12px 0}input,button{font:inherit;padding:10px;border-radius:6px;box-sizing:border-box}input{display:block;width:100%;margin-top:5px}button{cursor:pointer;margin:5px 5px 5px 0;background:#a7d4ff;color:#101927;border:0}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{color:#a7d4ff}[hidden]{display:none!important}#message{white-space:pre-wrap}
+button:active:not(:disabled){background:#4c91cf;color:#fff}
 </style>
 <h1>Finger Gate</h1>
 <p id="message" role="status">Loading secure session…</p>
@@ -21,7 +22,7 @@ body{font:16px system-ui;max-width:650px;margin:40px auto;padding:0 20px;backgro
 <h2>Device and network</h2><pre id="network"></pre><p id="address"></p>
 <button id="refresh">Refresh status</button><button id="finish" hidden>Finish setup and close AP</button>
 <p id="recoveryInfo"></p><button id="openRecovery">Open recovery AP (5 minutes)</button>
-<p id="maintenanceInfo"></p><button id="startMaintenance">Start AP-only maintenance</button><button id="stopMaintenance" hidden>Finish maintenance</button>
+<div id="otaSection"><h3>Firmware update</h3><p>Choose a trusted firmware .bin. Use the home network or recovery AP. The device restarts after selection. Transfer progress does not confirm flash validation.</p><button id="otaBaseline">Confirm USB baseline</button><button id="otaStatus">Check firmware status</button><p id="otaStatusText"></p><form id="otaUpload"><label>Firmware image<input id="otaFile" type="file" accept=".bin,application/octet-stream" required></label><button>Upload firmware</button></form><p id="otaProgress" role="status"></p></div>
 <form id="apPassword"><label>Individual FingerGate AP password (8–63 printable ASCII characters)<input name="password" type="password" minlength="8" maxlength="63" autocomplete="new-password" required></label><button>Save AP password</button></form>
 <div id="wifiSection" hidden><h3>Wi-Fi setup</h3><form id="wifi"><label>SSID<input name="ssid" required maxlength="32"></label><label>Wi-Fi password<input name="password" type="password" autocomplete="off" maxlength="63"></label><button>Connect</button></form></div>
   <h2>Fingerprints</h2>
@@ -58,13 +59,9 @@ async function refresh(){
  byId('wifiSection').hidden=!state.ap_active;
  byId('wifi').querySelector('button').disabled=!!state.trial||!!state.ap_closing||networkPending;
   byId('openRecovery').disabled=!!state.ap_active||networkPending;
-  byId('startMaintenance').hidden=!state.ap_active||!!state.maintenance||!!state.maintenance_entering;
-  byId('startMaintenance').disabled=!!state.trial||!!state.ap_closing||!!state.maintenance_entering||networkPending;
-  byId('stopMaintenance').hidden=!state.maintenance;
-  byId('stopMaintenance').disabled=networkPending;
+  byId('otaSection').hidden=false;
   byId('apPassword').hidden=!!state.ap_active;
   byId('recoveryInfo').textContent=state.ap_active?'AP '+state.ap_ssid+' is active'+(state.recovery?' for '+Math.ceil(state.ap_remaining_ms/1000)+' seconds':'')+'. Join this AP, then open https://192.168.4.1/ and sign in to change Wi-Fi. AP password: '+(state.ap_password_custom?'individual password you set.':'developer default (fingergate).'):'AP is off. Its password is '+(state.ap_password_custom?'individually configured.':'still the developer default.');
-  byId('maintenanceInfo').textContent=state.maintenance?'AP-only maintenance is active. Station reconnection and recovery transitions are paused until maintenance finishes.':state.maintenance_entering?'Disconnecting the station before AP-only maintenance.':'Maintenance is available only while connected through the FingerGate AP.';
   if(state.ap_active||['connecting','restoring','reconnecting'].includes(state.state)||networkPending||pendingDoorCommand){
   pollTimer=setTimeout(()=>refresh().catch(()=>message('Network connection changed. Rejoin FingerGate AP and open https://192.168.4.1/, or open the device HTTPS address on the saved network.')),1000);
  }
@@ -100,8 +97,9 @@ onForm('apPassword',data=>networkCommand('network/ap-password',data));
   byId('doorSensor').oninput=()=>{doorDirty=true;};
   byId('doorSensor').onsubmit=async event=>{event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;try{const queued=await api('door-sensor',{enabled:event.target.elements.enabled.checked?'true':'false',contact:event.target.elements.contact.value});pendingDoorCommand=queued.command_id;pendingDoorBoot=queued.command_boot_id;doorDirty=true;message('Contact settings queued. Waiting for sensor task…');await refresh();}catch(error){message(error.message);}finally{button.disabled=false;}};
 byId('openRecovery').onclick=()=>networkCommand('network/recovery',{}).catch(e=>message(e.message));
-byId('startMaintenance').onclick=()=>networkCommand('maintenance',{}).catch(e=>message(e.message));
-byId('stopMaintenance').onclick=()=>networkCommand('maintenance',undefined,'DELETE').catch(e=>message(e.message));
+byId('otaStatus').onclick=async()=>{try{const state=await api('ota');byId('otaStatusText').textContent='Version: '+state.version+'; running: '+state.running+'; selected: '+state.selected+'; baseline: '+(state.baseline_ready?'confirmed':'not confirmed')+'; OTA: '+state.status;}catch(e){message(e.message);}};
+byId('otaBaseline').onclick=async()=>{try{await api('ota/baseline',{});message('Baseline confirmed. You may now upload trusted firmware.');}catch(e){message(e.message);}};
+byId('otaUpload').onsubmit=event=>{event.preventDefault();const report=text=>{byId('otaProgress').textContent=text;message(text);};const file=byId('otaFile').files[0];if(!file||!file.name.toLowerCase().endsWith('.bin')||!file.size||file.size>0x1d0000){report('Select a firmware .bin file no larger than the OTA slot.');return;}const button=event.target.querySelector('button');button.disabled=true;clearTimeout(pollTimer);clearTimeout(fingerTimer);const xhr=new XMLHttpRequest();xhr.open('POST','/api/ota/upload');xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.setRequestHeader('X-CSRF-Token',csrf);xhr.upload.onprogress=progress=>{if(progress.lengthComputable)byId('otaProgress').textContent='Sent '+Math.floor(progress.loaded*100/progress.total)+'%. Waiting for device validation.';};xhr.onload=()=>{button.disabled=false;if(xhr.status===202){report('Device is restarting. Reconnect and check the version; the update is not confirmed until startup validation succeeds.');}else{let error='Upload failed';try{error=JSON.parse(xhr.responseText).error||error;}catch(_){}report(error+'. Reconnect to the device before retrying.');}};xhr.onerror=()=>{button.disabled=false;report('Connection lost. Update outcome may be unknown; reconnect and check the device before retrying.');};xhr.send(file);};
 byId('refresh').onclick=()=>Promise.all([refresh(),refreshFingerprints()]).catch(e=>message(e.message));
 byId('finish').onclick=()=>networkCommand('acknowledge',{}).catch(e=>message(e.message));
 byId('logout').onclick=async()=>{try{await api('logout',{});showLogin();message('Signed out.');}catch(e){message(e.message);}};

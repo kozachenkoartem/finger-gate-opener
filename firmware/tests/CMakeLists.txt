@@ -169,6 +169,33 @@ target_include_directories(hub_auth_test PRIVATE ../main)
 target_link_libraries(hub_auth_test PRIVATE OpenSSL::Crypto)
 add_test(NAME hub_auth_test COMMAND hub_auth_test)
 
+add_executable(ota_transaction_test ota_transaction_test.cpp ../main/ota_transaction.cpp)
+target_compile_features(ota_transaction_test PRIVATE cxx_std_17)
+target_include_directories(ota_transaction_test PRIVATE ../main)
+add_test(NAME ota_transaction_test COMMAND ota_transaction_test)
+
+add_executable(ota_network_lease_test ota_network_lease_test.cpp)
+target_compile_features(ota_network_lease_test PRIVATE cxx_std_17)
+target_include_directories(ota_network_lease_test PRIVATE ../main)
+add_test(NAME ota_network_lease_test COMMAND ota_network_lease_test)
+
+add_executable(ota_journal_test ota_journal_test.cpp ../main/ota_journal.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
+target_compile_features(ota_journal_test PRIVATE cxx_std_17)
+target_include_directories(ota_journal_test PRIVATE ../main)
+add_test(NAME ota_journal_test COMMAND ota_journal_test)
+
+add_executable(ota_recovery_test ota_recovery_test.cpp ../main/ota_recovery.cpp ../main/ota_journal.cpp
+    ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
+    ../main/audit_store.cpp ../main/time_service.cpp)
+target_compile_features(ota_recovery_test PRIVATE cxx_std_17)
+target_include_directories(ota_recovery_test PRIVATE ../main)
+add_test(NAME ota_recovery_test COMMAND ota_recovery_test)
+
+add_executable(ota_boot_health_test ota_boot_health_test.cpp ../main/ota_boot_health.cpp)
+target_compile_features(ota_boot_health_test PRIVATE cxx_std_17)
+target_include_directories(ota_boot_health_test PRIVATE ../main)
+add_test(NAME ota_boot_health_test COMMAND ota_boot_health_test)
+
 find_program(NODE_EXECUTABLE node)
 if(NODE_EXECUTABLE)
     add_test(NAME web_network_test COMMAND "${NODE_EXECUTABLE}"

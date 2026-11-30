@@ -16,11 +16,48 @@
 #include "nvs_storage.hpp"
 #include "http_server.hpp"
 #include "time_service.hpp"
+#include "ota_boot_guard.hpp"
+#include "ota_boot_health.hpp"
+#include "ota_recovery.hpp"
+#include "ota_restart_safety.hpp"
+#include "esp_ota_ops.h"
+#include "esp_timer.h"
 
 namespace {
 
 constexpr char kLogTag[] = "board_check";
 constexpr int kTouchOutGpio = 3;
+constexpr uint64_t kOtaReconcileIntervalMs = 5000;
+
+void reconcile_ota_startup(fg::OtaJournal& journal, fg::AuditPublisher& audit)
+{
+    if (fg::ota_boot_guard_pending()) return;
+    fg::OtaJournalEntry entry;
+    if (journal.load(&entry) != fg::StoreResult::Ok) return;
+    const auto* running = esp_ota_get_running_partition();
+    const auto* selected = esp_ota_get_boot_partition();
+    const auto* target = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+        static_cast<esp_partition_subtype_t>(entry.target_subtype), nullptr);
+    if (!running || !selected || !target) return;
+    if (running->subtype != entry.target_subtype && selected->subtype == running->subtype) {
+        esp_ota_img_states_t running_state = ESP_OTA_IMG_UNDEFINED;
+        if (esp_ota_get_state_partition(running, &running_state) != ESP_OK || running_state != ESP_OTA_IMG_VALID) return;
+    }
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    auto observed = fg::OtaBootState::Unknown;
+    if (esp_ota_get_state_partition(target, &state) == ESP_OK) {
+        if (state == ESP_OTA_IMG_PENDING_VERIFY) observed = fg::OtaBootState::PendingVerification;
+        else if (state == ESP_OTA_IMG_VALID) observed = fg::OtaBootState::Valid;
+        else if (state == ESP_OTA_IMG_INVALID || state == ESP_OTA_IMG_ABORTED) observed = fg::OtaBootState::Invalid;
+    }
+    const auto result = fg::reconcile_ota(journal, audit, running->subtype, selected->subtype, observed,
+                                           static_cast<uint64_t>(esp_timer_get_time() / 1000));
+    if (result == fg::OtaRecoveryResult::RestartRequired) {
+        if (!fg::ota_prepare_safe_restart()) ESP_LOGE(kLogTag, "Cannot force gate inactive before OTA restart");
+        esp_restart();
+    }
+    if (result == fg::OtaRecoveryResult::Unavailable) ESP_LOGW(kLogTag, "OTA recovery is not yet available");
+}
 
 const char* chip_model_name(esp_chip_model_t model)
 {
@@ -101,6 +138,7 @@ void configure_touch_out()
 
 extern "C" void app_main()
 {
+    fg::ota_boot_guard_start();
     esp_chip_info_t chip_info = {};
     esp_chip_info(&chip_info);
     const esp_reset_reason_t reset_reason = esp_reset_reason();
@@ -112,19 +150,26 @@ extern "C" void app_main()
     ESP_LOGI(kLogTag, "Free heap: %lu bytes", static_cast<unsigned long>(esp_get_free_heap_size()));
 
     configure_touch_out();
-    if (fg::GateActuator::establish_safe_outputs() != ESP_OK)
+    const bool safe_outputs = fg::GateActuator::establish_safe_outputs() == ESP_OK;
+    if (!safe_outputs)
         ESP_LOGE(kLogTag, "Cannot establish safe gate outputs before service initialization");
+    if (!safe_outputs) fg::ota_boot_guard_fail();
     static fg::NvsKeyValueStore storage;
     if (storage.initialize() != fg::StoreResult::Ok) {
         ESP_LOGE(kLogTag, "NVS initialization failed; provisioning is disabled");
+        fg::ota_boot_guard_fail();
         return;
     }
+    fg::ota_boot_guard_ready(fg::OtaBootHealth::kStorage);
     static fg::EspAuditStorage audit_storage;
     static fg::AuditStore audit_store(audit_storage);
     static fg::TimeService time_service;
     static fg::AuditPublisher audit(audit_store, 16, &time_service);
-    if (audit_store.initialize() != fg::AuditResult::Ok)
+    static fg::OtaJournal ota_journal(storage);
+    if (audit_store.initialize() != fg::AuditResult::Ok) {
         ESP_LOGE(kLogTag, "Audit storage unavailable; local fingerprint access remains enabled");
+        fg::ota_boot_guard_fail();
+    } else fg::ota_boot_guard_ready(fg::OtaBootHealth::kAudit);
     static fg::ConfigStore config(storage);
     static fg::DoorSensor door_sensor(audit, config);
     door_sensor.start();
@@ -133,19 +178,31 @@ extern "C" void app_main()
     hub_ledger.initialize();
     hub_auth.attach_ledger(hub_ledger);
     static fg::FingerprintTask fingerprint_task(storage, audit, hub_auth, hub_ledger);
-    fingerprint_task.start();
+    fg::ota_restart_bind_gate(&fingerprint_task);
+    if (!fingerprint_task.start() || !safe_outputs) fg::ota_boot_guard_fail();
     static fg::Provisioning provisioning(storage, fingerprint_task);
     const esp_err_t network_result = provisioning.start();
     if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {
+        fg::ota_boot_guard_ready(fg::OtaBootHealth::kNetwork);
         static fg::AdminServer admin(storage, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
         admin.start();
     } else {
+        fg::ota_boot_guard_fail();
         ESP_LOGE(kLogTag, "Networking unavailable: %s", esp_err_to_name(network_result));
     }
 
+    uint64_t next_ota_reconcile = 0;
     while (true) {
         if (network_result == ESP_OK) provisioning.poll();
+        const auto now = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+        if (now >= next_ota_reconcile) {
+            if (provisioning.begin_ota_reconciliation()) {
+                reconcile_ota_startup(ota_journal, audit);
+                provisioning.end_ota_reconciliation();
+            }
+            next_ota_reconcile = now + kOtaReconcileIntervalMs;
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }

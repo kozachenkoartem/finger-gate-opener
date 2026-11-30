@@ -76,6 +76,30 @@ bool GateActuator::set_pulse_ms(uint32_t milliseconds)
     return true;
 }
 
+void GateActuator::inhibit(bool value)
+{
+    portENTER_CRITICAL(&pulse_mux_);
+    inhibited_ = value;
+    portEXIT_CRITICAL(&pulse_mux_);
+}
+
+bool GateActuator::active()
+{
+    portENTER_CRITICAL(&pulse_mux_);
+    const bool value = active_;
+    portEXIT_CRITICAL(&pulse_mux_);
+    return value;
+}
+
+bool GateActuator::force_inactive()
+{
+    portENTER_CRITICAL(&pulse_mux_);
+    const auto result = set_inactive_levels();
+    if (result == ESP_OK) active_ = false;
+    portEXIT_CRITICAL(&pulse_mux_);
+    return result == ESP_OK;
+}
+
 bool IRAM_ATTR GateActuator::alarm(gptimer_handle_t, const gptimer_alarm_event_data_t*, void* context)
 {
     auto* gate = static_cast<GateActuator*>(context);
@@ -92,7 +116,7 @@ PulseResult GateActuator::pulse()
     if (!ready_) return {};
     // Нельзя допустить вытеснение между постановкой alarm и включением выхода.
     portENTER_CRITICAL(&pulse_mux_);
-    if (active_) { portEXIT_CRITICAL(&pulse_mux_); return {}; }
+    if (active_ || inhibited_) { portEXIT_CRITICAL(&pulse_mux_); return {}; }
     active_ = true;
     const uint32_t pulse_ms = pulse_ms_;
     const uint64_t pulse_ticks = static_cast<uint64_t>(pulse_ms) * (kTimerHz / 1000);

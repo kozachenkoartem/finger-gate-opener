@@ -19,11 +19,15 @@ public:
     bool connect(const fg::WifiCredentials& credentials, uint32_t attempt) override
     { targets.push_back(credentials.ssid); current = attempt; return connect_ok; }
     bool disconnect() override { ++disconnects; return disconnect_ok; }
+    bool enter_ap_only() override { ++ap_only_enters; return ap_only_ok; }
+    bool leave_ap_only() override { ++ap_only_leaves; return ap_restore_ok; }
     bool station_idle() const override { return station_is_idle; }
     std::vector<std::string> targets;
     std::string ap_password;
     uint32_t current = 0;
     int opens = 0, closes = 0, disconnects = 0;
+    int ap_only_enters = 0, ap_only_leaves = 0;
+    bool ap_only_ok = true, ap_restore_ok = true;
     bool open_ok = true, close_ok = true, connect_ok = true, disconnect_ok = true, station_is_idle = true;
 };
 
@@ -87,21 +91,28 @@ void test_expiry_timeout_and_regular_reconnect()
     Port port;
     fg::WifiLifecycle wifi(storage, port);
     wifi.initialize(0);
+    require(!wifi.station_transition_complete(), "OTA waits for asynchronous saved-network association");
     wifi.got_ip(port.current, "10.0.0.2", 10);
+    require(wifi.station_transition_complete(), "connected station is stable for OTA");
     wifi.disconnected(port.current, 20);
+    require(wifi.station_transition_complete(), "saved-network retry delay permits AP OTA");
     wifi.poll(5019);
     require(port.targets.size() == 1 && port.opens == 0, "ordinary loss waits before retry and never opens AP");
     wifi.poll(5020);
     require(port.targets.size() == 2 && port.opens == 0, "saved station reconnects after five seconds");
+    require(!wifi.station_transition_complete(), "OTA cannot start during a saved-network retry");
     wifi.got_ip(port.current, "10.0.0.2", 5030);
     wifi.open_recovery(6000);
+    wifi.extend_ap_deadline(10000);
     wifi.configure_wifi({"new", "bad-password"}, 300000);
     port.close_ok = false;
     wifi.poll(306000);
+    require(port.closes == 0 && wifi.status().ap_active, "OTA pause preserves remaining AP lifetime");
+    wifi.poll(316000);
     require(port.targets.back() == "old" && wifi.status().ap_active && wifi.status().ap_closing,
             "expiry cancels trial safely and visibly retries failed AP close");
     port.close_ok = true;
-    wifi.poll(307000);
+    wifi.poll(317000);
     require(!wifi.status().ap_active, "expiry closes recovery AP even while old station reconnects");
 }
 
@@ -239,6 +250,7 @@ void test_maintenance_waits_for_sta_quiescence_before_becoming_active()
     wifi.poll(5);
     require(!wifi.status().maintenance_entering && wifi.status().maintenance && !wifi.status().connected,
             "only confirmed station quiescence activates the maintenance lease");
+    require(port.ap_only_enters == 1, "maintenance switches the radio to AP-only mode");
     const auto connections = port.targets.size();
     wifi.disconnected(port.current, 6);
     wifi.event_loss(7);
@@ -247,13 +259,62 @@ void test_maintenance_waits_for_sta_quiescence_before_becoming_active()
             "maintenance lease blocks STA retries, recovery cleanup, and AP expiry");
     require(wifi.open_recovery(deadline + 1001) == fg::NetworkResult::Busy &&
                 wifi.configure_wifi({"other", "password"}, deadline + 1001) == fg::NetworkResult::Busy,
-            "maintenance lease rejects competing recovery and station transitions");
+             "maintenance lease rejects competing recovery and station transitions");
+    port.ap_restore_ok = false;
+    require(wifi.exit_maintenance(deadline + 1002) == fg::NetworkResult::DriverFailed && wifi.status().maintenance,
+            "failed APSTA restore retains the maintenance lease for retry");
+    port.ap_restore_ok = true;
     require(wifi.exit_maintenance(deadline + 1002) == fg::NetworkResult::Ok, "explicit normal mode exit releases maintenance");
     require(!wifi.status().maintenance && port.targets.size() == connections + 1,
             "lease cleanup resumes the saved station connection");
+    require(port.ap_only_leaves == 2, "lease cleanup retries and restores APSTA mode");
     wifi.poll(deadline + 1002);
+    require(port.closes == 0 && wifi.status().ap_active,
+            "maintenance cleanup grants a fresh recovery window");
+    wifi.poll(deadline + 1002 + 300000);
     require(port.closes == 1 && !wifi.status().ap_active,
-            "expired recovery AP closes after maintenance cleanup");
+            "recovery AP closes after the renewed window");
+}
+
+void test_maintenance_rejects_failed_ap_only_transition()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore(storage).save_wifi({"saved", "password"});
+    Port port;
+    fg::WifiLifecycle wifi(storage, port);
+    require(wifi.initialize(0), "lifecycle initializes");
+    wifi.got_ip(port.current, "10.0.0.2", 1);
+    require(wifi.open_recovery(2) == fg::NetworkResult::Ok, "recovery opens");
+    port.ap_only_ok = false;
+    require(wifi.enter_maintenance(3) == fg::NetworkResult::Ok, "maintenance begins");
+    wifi.poll(4);
+    require(!wifi.status().maintenance && !wifi.status().maintenance_entering,
+            "failed AP-only transition never admits maintenance");
+    require(port.ap_only_leaves == 1 && port.targets.size() == 2,
+            "failed AP-only transition restores station mode");
+}
+
+void test_failed_maintenance_restore_is_retried()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore(storage).save_wifi({"old", "old-password"});
+    Port port;
+    fg::WifiLifecycle wifi(storage, port);
+    wifi.initialize(0);
+    wifi.got_ip(port.current, "10.0.0.2", 1);
+    wifi.open_recovery(2);
+    port.ap_only_ok = false;
+    port.ap_restore_ok = false;
+    require(wifi.enter_maintenance(3) == fg::NetworkResult::Ok, "maintenance begins");
+    wifi.poll(4);
+    require(wifi.status().maintenance_entering && !wifi.status().connected && port.ap_only_leaves == 1,
+            "failed restoration remains in transition without stale station IP");
+    wifi.poll(500000);
+    require(wifi.status().ap_active && port.closes == 0, "failed restoration keeps recovery AP available");
+    port.ap_restore_ok = true;
+    wifi.poll(501000);
+    require(!wifi.status().maintenance_entering && port.targets.size() == 2,
+            "successful restoration resumes saved network");
 }
 
 void test_maintenance_quiesce_timeout_restores_saved_station()
@@ -289,4 +350,6 @@ int main()
     test_startup_fallback_is_absolute_and_retries();
     test_maintenance_waits_for_sta_quiescence_before_becoming_active();
     test_maintenance_quiesce_timeout_restores_saved_station();
+    test_maintenance_rejects_failed_ap_only_transition();
+    test_failed_maintenance_restore_is_retried();
 }

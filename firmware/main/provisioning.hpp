@@ -12,6 +12,7 @@
 #include "wifi_event_gate.hpp"
 #include "wifi_lifecycle.hpp"
 #include "network_requests.hpp"
+#include "ota_network_lease.hpp"
 
 namespace fg {
 class Provisioning final : private NetworkPort {
@@ -23,6 +24,10 @@ public:
     std::string status_json();
     std::string maintenance_json();
     bool ap_active();
+    bool begin_ota();
+    bool begin_ota_reconciliation();
+    void end_ota_reconciliation();
+    void end_ota();
     const std::string& hostname() const { return hostname_; }
     uint32_t reserve(NetworkOperation operation, const WifiCredentials& credentials = {}, const std::string& password = {});
     void finish_response(uint32_t id, bool sent);
@@ -42,6 +47,8 @@ private:
     bool close_ap() override;
     bool connect(const WifiCredentials& credentials, uint32_t attempt) override;
     bool disconnect() override;
+    bool enter_ap_only() override;
+    bool leave_ap_only() override;
     bool station_idle() const override { return station_idle_; }
     bool ap_restarted_station() const override { return radio_restarted_; }
     bool configure_ap(const std::string& password);
@@ -68,6 +75,12 @@ private:
     bool start_pending_ = false;
     uint64_t next_snapshot_ = 0;
     uint32_t maintenance_start_id_ = 0;
+    bool network_command_running_ = false;
+    OtaNetworkLease ota_lease_;
+    uint32_t ota_lease_id_ = 0;
+    uint64_t ota_lease_started_ = 0;
+    uint64_t ota_paused_ms_ = 0;
+    bool ota_reconciliation_ = false;
     std::mutex mutex_;
     NetworkRequests requests_;
     WifiStatus cached_;

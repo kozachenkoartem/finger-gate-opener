@@ -24,6 +24,7 @@ vm.runInContext(script, context);
 await new Promise(resolve=>setImmediate(resolve));
 element('message').textContent = 'New Wi-Fi trial queued';
 await vm.runInContext('pendingWifiCommand=7; refresh()', context);
+assert.equal(element('otaSection').hidden, false, 'OTA is available on ordinary STA without maintenance');
 assert.match(element('message').textContent, /not started.*busy/i,
     'Owner rejection after HTTP 202 must not leave the UI claiming a queued trial');
 
@@ -54,3 +55,33 @@ assert.match(element('message').textContent, /Contact settings applied/, 'termin
 assert.match(element('doorStatus').textContent, /sensor ready.*storage available/i,
     'door storage failure and sensor readiness are reported independently');
 console.log('Door command UI lifecycle: PASS');
+
+let xhr;
+context.XMLHttpRequest = class {
+    constructor(){xhr=this;this.upload={};this.headers={};}
+    open(method,path){this.method=method;this.path=path;}
+    setRequestHeader(name,value){this.headers[name]=value;}
+    send(body){this.body=body;}
+};
+const firmware = {name:'release.bin',size:4096};
+element('otaFile').files = [firmware];
+vm.runInContext("csrf='test-csrf'", context);
+element('otaUpload').onsubmit({preventDefault(){},target:element('otaUpload')});
+assert.equal(xhr.method, 'POST');
+assert.equal(xhr.path, '/api/ota/upload');
+assert.equal(xhr.headers['Content-Type'], 'application/octet-stream');
+assert.equal(xhr.headers['X-CSRF-Token'], 'test-csrf');
+assert.equal(xhr.body, firmware, 'raw firmware file is sent without JSON or multipart wrapping');
+xhr.status = 202;
+xhr.onload();
+assert.match(element('message').textContent, /not confirmed until startup validation/i);
+assert.match(element('otaProgress').textContent, /restart/i, 'upload outcome is visible beside the firmware form');
+element('otaUpload').onsubmit({preventDefault(){},target:element('otaUpload')});
+xhr.status = 400;
+xhr.responseText = JSON.stringify({error:'Firmware validation or preparation failed'});
+xhr.onload();
+assert.match(element('otaProgress').textContent, /firmware validation/i, 'validation errors replace the progress message beside the form');
+element('otaUpload').onsubmit({preventDefault(){},target:element('otaUpload')});
+xhr.onerror();
+assert.match(element('otaProgress').textContent, /connection lost/i, 'connection loss is visible beside the firmware form');
+console.log('OTA UI raw upload: PASS');
