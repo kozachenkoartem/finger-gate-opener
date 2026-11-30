@@ -38,6 +38,8 @@ struct AuditRecord {
     AuditCursor id;
     std::array<char, 64> name{};
     std::array<char, 64> request_id{};
+    uint16_t event_code = 0;
+    uint16_t reason_code = 0;
 };
 
 struct AuditPage {

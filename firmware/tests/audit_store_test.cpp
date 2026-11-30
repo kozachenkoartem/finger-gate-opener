@@ -1,4 +1,6 @@
 #include "audit_store.hpp"
+#include "event_journal/events.hpp"
+#include "gate_event_catalog.hpp"
 
 #include <cstdlib>
 #include <algorithm>
@@ -104,6 +106,53 @@ void test_new_writer_matches_frozen_legacy_layout()
     require(storage.read(fg::AuditStore::kDataOffset, actual.data(), actual.size()) == fg::AuditResult::Ok,
             "read new record as legacy bytes");
     require(actual == expected, "new writer preserves exact legacy record bytes");
+}
+
+void test_event_extension_round_trip_and_old_reader_fields()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "initialize for extension round trip");
+    fg::AuditRecord event{};
+    event.type = fg::AuditType::System;
+    event.result = fg::AuditResultCode::Failed;
+    event.source = fg::AuditSource::Admin;
+    event.event_code = static_cast<uint16_t>(event_journal::CommonEvent::OtaFailed);
+    event.reason_code = static_cast<uint16_t>(event_journal::OtaReason::SizeMismatch);
+    event.ota = fg::OtaAuditDetails{55, 4096, {}};
+    require(audit.append(event) == fg::AuditResult::Ok, "write event extension");
+    fg::AuditPage page;
+    require(audit.read_after({}, 1, &page) == fg::AuditResult::Ok && page.events.size() == 1 &&
+            page.events[0].event_code == event.event_code && page.events[0].reason_code == event.reason_code,
+            "event extension survives readback");
+    std::array<uint8_t, fg::AuditStore::kRecordSize> bytes{};
+    require(storage.read(fg::AuditStore::kDataOffset, bytes.data(), bytes.size()) == fg::AuditResult::Ok,
+            "read record with frozen reader");
+    require(bytes[6] == 6 && bytes[7] == 3 && bytes[8] == 1 &&
+            crc32(bytes.data(), bytes.size() - 4) == static_cast<uint32_t>(bytes[508] | (uint32_t{bytes[509]} << 8) |
+                (uint32_t{bytes[510]} << 16) | (uint32_t{bytes[511]} << 24)),
+            "legacy reader still sees type, result, source and valid checksum");
+    require(static_cast<uint16_t>(fg::GateEvent::Access) > static_cast<uint16_t>(event_journal::CommonEvent::OtaRecoveryUnconfirmed),
+            "project and shared event ranges are distinct");
+}
+
+void test_unknown_event_extension_does_not_hide_record()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "initialize for unknown extension fixture");
+    auto bytes = legacy_record(42);
+    put<uint32_t>(&bytes, 228, 0x56454746);
+    put<uint16_t>(&bytes, 232, 2);
+    put<uint16_t>(&bytes, 234, 4);
+    put<uint16_t>(&bytes, 236, 0xffff);
+    put<uint32_t>(&bytes, bytes.size() - 4, crc32(bytes.data(), bytes.size() - 4));
+    require(storage.write(fg::AuditStore::kDataOffset, bytes.data(), bytes.size()) == fg::AuditResult::Ok,
+            "write unknown version fixture");
+    fg::AuditPage page;
+    require(audit.read_after({}, 1, &page) == fg::AuditResult::Ok && page.events.size() == 1 &&
+            page.events[0].event_code == 0 && page.events[0].elapsed_ms == 42,
+            "unknown extension remains an accessible legacy event");
 }
 
 void test_legacy_and_unrecognized_timestamp_extensions_remain_unknown()
@@ -426,6 +475,8 @@ int main()
 {
     test_empty_store_accepts_first_event();
     test_new_writer_matches_frozen_legacy_layout();
+    test_event_extension_round_trip_and_old_reader_fields();
+    test_unknown_event_extension_does_not_hide_record();
     test_legacy_and_unrecognized_timestamp_extensions_remain_unknown();
     test_timestamp_extension_survives_reboot_rotation_and_crc_recovery();
     test_clear_discards_timestamp_extension_without_changing_record_layout();

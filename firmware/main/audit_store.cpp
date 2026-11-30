@@ -9,6 +9,10 @@ constexpr uint32_t kOtaMagic = 0x41544f46;
 constexpr uint16_t kExtensionVersion = 1;
 constexpr size_t kTimestampOffset = 160;
 constexpr size_t kOtaOffset = 176;
+constexpr uint32_t kEventMagic = 0x56454746;
+constexpr uint16_t kEventVersion = 1;
+constexpr uint16_t kEventSize = 4;
+constexpr size_t kEventOffset = 228;
 
 template <typename T> void put(uint8_t* bytes, size_t offset, T value)
 {
@@ -48,6 +52,13 @@ event_journal::Record encode(const AuditRecord& event)
         put<uint32_t>(bytes, kOtaOffset + 16, event.ota->image_size);
         std::memcpy(bytes + kOtaOffset + 20, event.ota->sha256.data(), event.ota->sha256.size());
     }
+    if (event.event_code) {
+        put<uint32_t>(bytes, kEventOffset, kEventMagic);
+        put<uint16_t>(bytes, kEventOffset + 4, kEventVersion);
+        put<uint16_t>(bytes, kEventOffset + 6, kEventSize);
+        put<uint16_t>(bytes, kEventOffset + 8, event.event_code);
+        put<uint16_t>(bytes, kEventOffset + 10, event.reason_code);
+    }
     return raw;
 }
 
@@ -71,6 +82,11 @@ AuditRecord decode(const event_journal::Record& raw)
         details.digest_valid = bytes[kOtaOffset + 6] == 1;
         std::memcpy(details.sha256.data(), bytes + kOtaOffset + 20, details.sha256.size());
         if (details.attempt_id && details.image_size) event.ota = details;
+    }
+    if (get<uint32_t>(bytes, kEventOffset) == kEventMagic &&
+        get<uint16_t>(bytes, kEventOffset + 4) == kEventVersion && get<uint16_t>(bytes, kEventOffset + 6) == kEventSize) {
+        event.event_code = get<uint16_t>(bytes, kEventOffset + 8);
+        event.reason_code = get<uint16_t>(bytes, kEventOffset + 10);
     }
     std::memcpy(event.name.data(), bytes + 32, event.name.size());
     std::memcpy(event.request_id.data(), bytes + 96, event.request_id.size());
