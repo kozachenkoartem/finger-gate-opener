@@ -1,6 +1,7 @@
 #include "audit_store.hpp"
 
 #include <cstdlib>
+#include <algorithm>
 #include <array>
 #include <iostream>
 
@@ -62,6 +63,47 @@ std::array<uint8_t, fg::AuditStore::kRecordSize> legacy_record(uint64_t elapsed)
     put<uint64_t>(&bytes, 24, elapsed);
     put<uint32_t>(&bytes, fg::AuditStore::kRecordSize - sizeof(uint32_t), crc32(bytes.data(), fg::AuditStore::kRecordSize - sizeof(uint32_t)));
     return bytes;
+}
+
+void test_new_writer_matches_frozen_legacy_layout()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "initialize for legacy encoding fixture");
+    fg::AuditRecord event{};
+    event.type = fg::AuditType::System;
+    event.result = fg::AuditResultCode::Accepted;
+    event.source = fg::AuditSource::Admin;
+    event.slot = 7;
+    event.elapsed_ms = 42;
+    event.timestamp_ms = 1700000000123;
+    event.ota = fg::OtaAuditDetails{123, 4096, {}};
+    require(audit.append(event) == fg::AuditResult::Ok, "write new event");
+    std::array<uint8_t, fg::AuditStore::kRecordSize> expected{};
+    expected.fill(0xff);
+    put<uint32_t>(&expected, 0, 0x46474152);
+    put<uint16_t>(&expected, 4, 1);
+    expected[6] = 6; expected[7] = 2; expected[8] = 1;
+    put<uint16_t>(&expected, 10, 7);
+    put<uint32_t>(&expected, 12, 1);
+    put<uint64_t>(&expected, 16, 1);
+    put<uint64_t>(&expected, 24, 42);
+    std::fill(expected.begin() + 32, expected.begin() + 160, 0);
+    put<uint32_t>(&expected, 160, 0x46544754);
+    put<uint16_t>(&expected, 164, 1);
+    expected[166] = 1;
+    put<uint64_t>(&expected, 168, 1700000000123ULL);
+    put<uint32_t>(&expected, 176, 0x41544f46);
+    put<uint16_t>(&expected, 180, 1);
+    expected[182] = 1;
+    put<uint64_t>(&expected, 184, 123);
+    put<uint32_t>(&expected, 192, 4096);
+    std::fill(expected.begin() + 196, expected.begin() + 228, 0);
+    put<uint32_t>(&expected, fg::AuditStore::kRecordSize - 4, crc32(expected.data(), fg::AuditStore::kRecordSize - 4));
+    std::array<uint8_t, fg::AuditStore::kRecordSize> actual{};
+    require(storage.read(fg::AuditStore::kDataOffset, actual.data(), actual.size()) == fg::AuditResult::Ok,
+            "read new record as legacy bytes");
+    require(actual == expected, "new writer preserves exact legacy record bytes");
 }
 
 void test_legacy_and_unrecognized_timestamp_extensions_remain_unknown()
@@ -383,6 +425,7 @@ void test_interrupted_clear_completes_on_reboot_in_a_new_epoch()
 int main()
 {
     test_empty_store_accepts_first_event();
+    test_new_writer_matches_frozen_legacy_layout();
     test_legacy_and_unrecognized_timestamp_extensions_remain_unknown();
     test_timestamp_extension_survives_reboot_rotation_and_crc_recovery();
     test_clear_discards_timestamp_extension_without_changing_record_layout();

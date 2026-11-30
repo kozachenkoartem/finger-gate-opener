@@ -4,6 +4,11 @@ project(finger_gate_protocol_tests LANGUAGES C CXX)
 
 enable_testing()
 
+add_library(event_journal_core ../components/event_journal/src/store.cpp)
+target_compile_features(event_journal_core PUBLIC cxx_std_17)
+target_include_directories(event_journal_core PUBLIC ../components/event_journal/include)
+link_libraries(event_journal_core)
+
 add_executable(r558s_protocol_test
     r558s_protocol_test.cpp
     ../main/r558s_protocol.cpp)

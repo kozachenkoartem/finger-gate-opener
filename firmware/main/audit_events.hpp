@@ -9,51 +9,20 @@
 #include <vector>
 
 #include "audit_store.hpp"
+#include "event_journal/publisher.hpp"
 
 namespace fg {
 
 class TimeService;
 
-class AuditSubscriber {
-public:
-    virtual ~AuditSubscriber() = default;
-    virtual bool on_audit_record(const AuditRecord& record) = 0;
-    virtual void on_audit_stream_retired() {}
-};
+using AuditSubscriber = event_journal::Subscriber<AuditRecord>;
+using EventStreamResult = event_journal::StreamResult;
+using JournalPublisher = event_journal::Publisher<AuditRecord, AuditStore, AuditPage, AuditCursor, AuditResult>;
 
-enum class EventStreamResult { Ok, Busy, Reset, Unavailable };
-
-class AuditPublisher {
+class AuditPublisher final : public JournalPublisher {
 public:
     explicit AuditPublisher(AuditStore& store, size_t capacity = 16, TimeService* time_service = nullptr);
-
-    bool publish(AuditRecord record);
-    bool append(AuditRecord record);
     bool append_ota_once(AuditRecord record);
-    size_t drain(size_t maximum);
-    bool subscribe(const std::shared_ptr<AuditSubscriber>& subscriber);
-    EventStreamResult subscribe_after(const std::shared_ptr<AuditSubscriber>& subscriber, AuditCursor after, AuditPage* replay);
-    void unsubscribe(const std::shared_ptr<AuditSubscriber>& subscriber);
-    bool clear();
-    uint32_t dropped_count() const { return dropped_count_.load(); }
-    uint32_t failed_count() const { return failed_count_.load(); }
-    AuditStore& store() { return store_; }
-
-private:
-    AuditStore& store_;
-    std::vector<AuditRecord> queue_;
-    size_t head_ = 0;
-    size_t size_ = 0;
-    std::mutex mutex_;
-    std::mutex operation_mutex_;
-    std::weak_ptr<AuditSubscriber> subscriber_;
-    AuditCursor subscriber_after_{};
-    uint64_t subscription_generation_ = 0;
-    std::atomic<uint32_t> dropped_count_{0};
-    std::atomic<uint32_t> failed_count_{0};
-    TimeService* time_service_ = nullptr;
-    void capture_timestamp(AuditRecord& record) const;
-    void deliver(const AuditRecord& record);
 };
 
 class AuditEventStream final : public AuditSubscriber, public std::enable_shared_from_this<AuditEventStream> {

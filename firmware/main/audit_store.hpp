@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <vector>
+#include "event_journal/store.hpp"
 
 #ifdef ESP_PLATFORM
 #include "esp_partition.h"
@@ -12,15 +13,12 @@
 
 namespace fg {
 
-enum class AuditResult { Ok, Invalid, Corrupt, Unavailable };
+using AuditResult = event_journal::Result;
 enum class AuditType : uint8_t { Access, Enrollment, User, Authentication, Network, Gate, System, Door, GatePulse };
 enum class AuditResultCode : uint8_t { Granted, Rejected, Accepted, Failed, Cleared, Opened, Closed };
 enum class AuditSource : uint8_t { Fingerprint, Admin, Hub, Device, DoorSensor };
 
-struct AuditCursor {
-    uint32_t epoch = 0;
-    uint64_t sequence = 0;
-};
+using AuditCursor = event_journal::Cursor;
 
 struct OtaAuditDetails {
     uint64_t attempt_id = 0;
@@ -48,37 +46,8 @@ struct AuditPage {
     bool has_more = false;
 };
 
-class AuditStorage {
-public:
-    virtual ~AuditStorage() = default;
-    virtual size_t size() const = 0;
-    virtual AuditResult read(size_t offset, void* data, size_t size) const = 0;
-    virtual AuditResult write(size_t offset, const void* data, size_t size) = 0;
-    virtual AuditResult erase(size_t offset, size_t size) = 0;
-};
-
-class MemoryAuditStorage final : public AuditStorage {
-public:
-    MemoryAuditStorage();
-
-    size_t size() const override;
-    AuditResult read(size_t offset, void* data, size_t size) const override;
-    AuditResult write(size_t offset, const void* data, size_t size) override;
-    AuditResult erase(size_t offset, size_t size) override;
-
-    void fail_after_write_bytes(size_t bytes);
-    void fail_next_append() { fail_after_write_bytes(0); }
-    void fail_next_commit() { fail_after_write_bytes(0); }
-    void fail_after_erase_operations(size_t operations);
-    void fail_next_erase() { fail_after_erase_operations(0); }
-    void corrupt_byte(size_t offset);
-
-private:
-    std::vector<uint8_t> bytes_;
-    size_t write_bytes_before_failure_ = kNoFailure;
-    size_t erase_operations_before_failure_ = kNoFailure;
-    static constexpr size_t kNoFailure = static_cast<size_t>(-1);
-};
+using AuditStorage = event_journal::Storage;
+using MemoryAuditStorage = event_journal::MemoryStorage;
 
 class AuditStore {
 public:
@@ -90,31 +59,17 @@ public:
     static constexpr size_t kPartitionSize = 67 * kSectorSize;
     static constexpr size_t kTimestampExtensionOffset = 160;
 
-    explicit AuditStore(AuditStorage& storage) : storage_(storage) {}
+    explicit AuditStore(AuditStorage& storage) : journal_(storage) {}
 
     AuditResult initialize();
     AuditResult append(AuditRecord event);
     AuditResult append_with_record(AuditRecord* event);
-    AuditResult contains_ota(const AuditRecord& event, bool* found);
+    AuditResult append_ota_once(AuditRecord* event, bool* inserted);
     AuditResult read_after(AuditCursor after, size_t limit, AuditPage* page);
     AuditResult clear();
 
 private:
-    struct Metadata;
-    struct StoredRecord;
-
-    AuditResult load_records(std::vector<StoredRecord>* records) const;
-    AuditResult write_metadata(bool clearing, uint32_t epoch, uint64_t reserved_next);
-    AuditResult complete_clear();
-    AuditResult write_record(size_t offset, const AuditRecord& record);
-    bool initialized_ = false;
-    bool clearing_ = false;
-    uint32_t epoch_ = 0;
-    uint64_t next_sequence_ = 0;
-    uint64_t reserved_next_ = 0;
-    uint64_t metadata_generation_ = 0;
-    int metadata_slot_ = -1;
-    AuditStorage& storage_;
+    event_journal::Store journal_;
 };
 
 #ifdef ESP_PLATFORM
