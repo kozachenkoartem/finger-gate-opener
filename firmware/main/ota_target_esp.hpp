@@ -3,6 +3,7 @@
 #include "audit_events.hpp"
 #include "ota_journal.hpp"
 #include "ota_transaction.hpp"
+#include "event_journal/events.hpp"
 
 #include "esp_ota_ops.h"
 #include "mbedtls/sha256.h"
@@ -17,7 +18,7 @@ public:
     bool write(const void* data, size_t size) override;
     bool finish() override;
     size_t image_size() const override { return image_size_; }
-    void reject_image() override { record_failure(); }
+    void reject_image() override { record_failure(event_journal::OtaReason::SizeMismatch); }
     void abort() override;
     OtaSelectionPreparation prepare_selection() override;
     bool select() override;
@@ -33,7 +34,8 @@ private:
     mbedtls_sha256_context sha_;
     bool digest_complete_ = false;
     bool failure_recorded_ = false;
-    void record_failure();
+    event_journal::OtaReason failure_reason_ = event_journal::OtaReason::Aborted;
+    void record_failure(event_journal::OtaReason reason);
 };
 
 }

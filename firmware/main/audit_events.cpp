@@ -1,11 +1,13 @@
 #include "audit_events.hpp"
 #include "audit_event_format.hpp"
 #include "time_service.hpp"
+#include "audit_event_catalog.hpp"
 
 namespace fg {
 AuditPublisher::AuditPublisher(AuditStore& store, size_t capacity, TimeService* time_service)
     : JournalPublisher(store, capacity, [time_service](AuditRecord& record) {
         if (time_service && !record.timestamp_ms) record.timestamp_ms = time_service->snapshot().timestamp_ms;
+        record.event_code = audit_event_code(record);
     }) {}
 
 bool AuditPublisher::append_ota_once(AuditRecord record)

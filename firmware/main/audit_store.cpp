@@ -1,4 +1,5 @@
 #include "audit_store.hpp"
+#include "audit_event_catalog.hpp"
 
 #include <cstring>
 
@@ -97,7 +98,7 @@ bool same_ota(const event_journal::Record& left, const event_journal::Record& ri
 {
     const auto* a = left.bytes.data();
     const auto* b = right.bytes.data();
-    return a[6] == b[6] && a[7] == b[7] && a[8] == b[8] &&
+    return a[8] == b[8] && audit_event_code(decode(left)) == audit_event_code(decode(right)) &&
         get<uint32_t>(a, kOtaOffset) == kOtaMagic && get<uint16_t>(a, kOtaOffset + 4) == kExtensionVersion &&
         get<uint64_t>(a, kOtaOffset + 8) == get<uint64_t>(b, kOtaOffset + 8);
 }

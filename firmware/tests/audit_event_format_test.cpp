@@ -1,4 +1,6 @@
 #include "audit_event_format.hpp"
+#include "event_journal/events.hpp"
+#include "gate_event_catalog.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -45,6 +47,8 @@ void test_existing_access_fields_keep_their_wire_types()
     require(rest.find("\"type\":0") != std::string::npos, "REST type remains numeric");
     require(rest.find("\"result\":0") != std::string::npos, "REST result remains numeric");
     require(rest.find("\"source\":0") != std::string::npos, "REST source remains numeric");
+    require(rest.find("\"event_code\":32769") != std::string::npos, "legacy access maps to gate catalog");
+    require(rest.find("\"reason_code\":0") != std::string::npos, "unknown reason is explicit");
     require(sse.find("\"type\":\"access\"") != std::string::npos, "SSE type remains string");
     require(sse.find("\"result\":\"granted\"") != std::string::npos, "SSE result remains string");
     require(sse.find("\"source\":0") != std::string::npos, "SSE source remains numeric");

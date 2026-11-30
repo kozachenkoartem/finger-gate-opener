@@ -56,6 +56,19 @@ assert.match(element('doorStatus').textContent, /sensor ready.*storage available
     'door storage failure and sensor readiness are reported independently');
 console.log('Door command UI lifecycle: PASS');
 
+status = {...status, events:[
+    {id:'1:10',event_code:0x0203,reason_code:4,type:6,result:3,source:1,source_name:'admin',elapsed_ms:2500,timestamp_ms:null},
+    {id:'1:11',event_code:0x8001,reason_code:0,type:0,result:0,source:0,source_name:'fingerprint',slot:0,elapsed_ms:1,timestamp_ms:1700000000000,name:'<img src=x>'},
+    {id:'1:12',event_code:65000,reason_code:0,type:200,result:200,source:255,source_name:'unknown',elapsed_ms:1,timestamp_ms:null},
+]};
+await vm.runInContext('refreshAudit()', context);
+assert.match(element('auditLog').textContent, /размер.*образа/i, 'OTA size mismatch is described accurately');
+assert.match(element('auditLog').textContent, /с момента запуска/i, 'unknown UTC is identified as uptime');
+assert.match(element('auditLog').textContent, /2023-11-14.*Z/, 'known time is shown in UTC');
+assert.match(element('auditLog').textContent, /<img src=x>/, 'untrusted names remain plain text');
+assert.match(element('auditLog').textContent, /Слот: 0/, 'valid fingerprint slot zero is displayed');
+assert.match(element('auditLog').textContent, /65000/, 'unknown event codes remain visible');
+
 let xhr;
 context.XMLHttpRequest = class {
     constructor(){xhr=this;this.upload={};this.headers={};}

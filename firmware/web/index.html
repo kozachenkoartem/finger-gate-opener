@@ -68,7 +68,33 @@ async function refresh(){
  return state;
 }
 async function issueHubToken(){const value=await api('hub/token',{});byId('hubToken').value=value.token;message('New Atlas token shown once. Store it now.');}
-async function refreshAudit(){const value=await api('audit');byId('auditLog').textContent=(value.events||[]).map(event=>event.id+' type '+event.type+' result '+event.result+' slot '+event.slot).join('\n')||'No retained events.';}
+const auditCodes={authentication:0x0101,network:0x0102,system:0x0103,otaPrepared:0x0201,otaConfirmed:0x0202,otaFailed:0x0203,otaRecovery:0x0204,access:0x8001,enrollment:0x8002,user:0x8003,gate:0x8004,door:0x8005,pulse:0x8006};
+const auditSources={fingerprint:'датчик отпечатка',admin:'администратор',hub:'хаб',device:'устройство',door_sensor:'датчик калитки'};
+const otaReasons={1:'ошибка начала записи',2:'ошибка записи или вычисления хеша',3:'ошибка завершения или проверки образа',4:'размер образа не совпадает с загрузкой',5:'операция прервана',6:'ошибка сохранения состояния обновления',7:'ошибка записи журнала',8:'причина не установлена'};
+function renderAuditEvent(event){
+ const code=Number(event.event_code)||0,result=Number(event.result),source=auditSources[event.source_name]||('источник '+event.source);let text;
+ switch(code){
+ case auditCodes.authentication:text=result===0?'Авторизация разрешена':result===1?'Запрос авторизации отклонён':result===2?'Операция авторизации выполнена':'Ошибка операции авторизации';break;
+ case auditCodes.network:text=result===2?'Сетевая команда принята':'Ошибка сетевой команды';break;
+ case auditCodes.system:text=result===4?'Журнал очищен':'Системное событие';break;
+ case auditCodes.otaPrepared:text='Образ проверен, подготовлено переключение';break;
+ case auditCodes.otaConfirmed:text='Обновление прошивки подтверждено';break;
+ case auditCodes.otaFailed:text='Обновление не выполнено: '+(otaReasons[event.reason_code]||'причина не уточнена');break;
+ case auditCodes.otaRecovery:text='Обновление не подтверждено после перезагрузки; причина не установлена';break;
+ case auditCodes.access:text=result===0?'Отпечаток распознан':'Доступ по отпечатку отклонён';break;
+ case auditCodes.enrollment:text=result===0?'Отпечаток зарегистрирован':'Регистрация отпечатка не завершена';break;
+ case auditCodes.user:text=result===2?'Данные пользователя изменены':'Ошибка изменения пользователя';break;
+ case auditCodes.gate:text=result===2?'Команда открытия принята':result===0?'Импульс открытия выполнен':'Команда открытия отклонена';break;
+ case auditCodes.door:text=result===5?'Датчик: калитка открыта':result===6?'Датчик: калитка закрыта':'Событие датчика калитки';break;
+ case auditCodes.pulse:text=result===2?'Настройка импульса сохранена':'Ошибка настройки импульса';break;
+ default:text='Неизвестное событие (код '+code+', тип '+event.type+', результат '+event.result+')';
+ }
+ const utc=event.timestamp_ms!==null&&event.timestamp_ms!==undefined?new Date(event.timestamp_ms):null;
+ const when=utc&&!Number.isNaN(utc.getTime())?utc.toISOString()+' UTC':'С момента запуска (на момент события): '+Math.floor((Number(event.elapsed_ms)||0)/1000)+' с';
+ const name=event.name?' | Имя: '+event.name:'';const slotApplies=[auditCodes.access,auditCodes.enrollment,auditCodes.user].includes(code)||(code===auditCodes.gate&&event.source_name==='fingerprint');const slot=slotApplies&&Number.isInteger(event.slot)?' | Слот: '+event.slot:'';
+ return when+' | '+text+' | Источник: '+source+name+slot+' | ID: '+event.id;
+}
+async function refreshAudit(){const value=await api('audit');byId('auditLog').textContent=(value.events||[]).map(renderAuditEvent).join('\n')||'Нет записей.';}
 function onForm(id,action){byId(id).onsubmit=async event=>{event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;try{await action(Object.fromEntries(new FormData(event.target)));event.target.reset();}catch(error){message(error.message);}finally{button.disabled=false;}};}
 onForm('login',async data=>showSession(await api('login',data)));
 onForm('password',async data=>{await api('password',data);showLogin();message('Password saved. Sign in with your new password.');});

@@ -1,4 +1,5 @@
 #include "audit_event_format.hpp"
+#include "audit_event_catalog.hpp"
 
 #include <algorithm>
 
@@ -79,6 +80,8 @@ std::string common_json(const AuditRecord& record)
             (record.ota->digest_valid ? json_string(digest) : "null") + "}";
     }
     return "\"id\":" + json_string(id(record)) + ",\"event\":" + json_string(event_name(record)) +
+        ",\"event_code\":" + std::to_string(audit_event_code(record)) +
+        ",\"reason_code\":" + std::to_string(record.reason_code) +
         ",\"source_name\":" + json_string(source_name(record.source)) + ",\"door_state\":" +
         json_string(door_state(record)) + ",\"elapsed_ms\":" + std::to_string(record.elapsed_ms) +
         ",\"timestamp_ms\":" + (record.timestamp_ms ? std::to_string(*record.timestamp_ms) : "null") +

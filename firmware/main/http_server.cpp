@@ -535,15 +535,15 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         AuditPage page;
         if (audit_.store().read_after({}, AuditStore::kRecordCapacity, &page) != AuditResult::Ok)
             return json_response(request, "503 Service Unavailable", "{\"error\":\"Audit storage unavailable\"}");
-        std::string body = "{\"events\":[";
+        httpd_resp_set_type(request, "application/json");
+        if (httpd_resp_sendstr_chunk(request, "{\"events\":[") != ESP_OK) return ESP_FAIL;
         for (size_t index = 0; index < page.events.size(); ++index) {
-            if (index) body += ',';
-            const AuditRecord& event = page.events[index];
-            body += "{\"id\":" + json_quote(std::to_string(event.id.epoch) + ":" + std::to_string(event.id.sequence)) +
-                    ",\"type\":" + std::to_string(static_cast<unsigned>(event.type)) + ",\"result\":" +
-                    std::to_string(static_cast<unsigned>(event.result)) + ",\"slot\":" + std::to_string(event.slot) + "}";
+            if (index && httpd_resp_sendstr_chunk(request, ",") != ESP_OK) return ESP_FAIL;
+            const auto body = audit_event_rest_json(page.events[index]);
+            if (httpd_resp_send_chunk(request, body.data(), body.size()) != ESP_OK) return ESP_FAIL;
         }
-        return json_response(request, "200 OK", body + "]}");
+        if (httpd_resp_sendstr_chunk(request, "]}") != ESP_OK) return ESP_FAIL;
+        return httpd_resp_send_chunk(request, nullptr, 0);
     }
     if (path == "/api/audit/clear") {
         const bool cleared = audit_.clear();

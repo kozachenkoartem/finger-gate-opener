@@ -14,6 +14,22 @@ struct Observer final : Subscriber<Record> {
 };
 bool same_key(const Record& a, const Record& b) { return a.bytes[32] == b.bytes[32]; }
 void require(bool condition) { if (!condition) std::abort(); }
+class ChangingStorage final : public Storage {
+public:
+    size_t size() const override { return memory.size(); }
+    Result read(size_t offset, void* data, size_t size) const override
+    {
+        const auto result = memory.read(offset, data, size);
+        if (enabled && offset == kDataOffset && size == kRecordSize && ++reads == 2)
+            static_cast<uint8_t*>(data)[32] ^= 1;
+        return result;
+    }
+    Result write(size_t offset, const void* data, size_t size) override { return memory.write(offset, data, size); }
+    Result erase(size_t offset, size_t size) override { return memory.erase(offset, size); }
+    MemoryStorage memory;
+    bool enabled = false;
+    mutable int reads = 0;
+};
 }
 
 int main()
@@ -52,4 +68,16 @@ int main()
     for (auto& writer : writers) writer.join();
     require(restarted.read_after({}, 10, &page) == Result::Ok);
     require(page.events.size() == 3);
+
+    ChangingStorage unstable;
+    Store checked(unstable);
+    require(checked.initialize() == Result::Ok);
+    Record first;
+    first.bytes[32] = 7;
+    require(checked.append(&first) == Result::Ok);
+    unstable.enabled = true;
+    Record next;
+    next.bytes[32] = 8;
+    bool inserted = false;
+    require(checked.append_once(&next, same_key, &inserted) == Result::Corrupt && !inserted);
 }

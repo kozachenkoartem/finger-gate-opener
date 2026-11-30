@@ -1,4 +1,5 @@
 #include "ota_recovery.hpp"
+#include "event_journal/events.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -53,5 +54,16 @@ int main()
     require(journal.load(&saved) == StoreResult::NotFound, "journal cleared after durable audit");
     AuditPage page;
     require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 1 &&
-            page.events[0].ota && page.events[0].ota->attempt_id == 42, "outcome recorded once");
+            page.events[0].ota && page.events[0].ota->attempt_id == 42 &&
+            page.events[0].event_code == static_cast<uint16_t>(event_journal::CommonEvent::OtaConfirmed),
+            "confirmed outcome recorded once using the common catalog");
+
+    entry.attempt_id = 43;
+    require(journal.save(entry) == StoreResult::Ok, "save second attempt");
+    require(reconcile_ota(journal, publisher, 0x10, 0x10, OtaBootState::Invalid, 5) == OtaRecoveryResult::Recorded,
+            "recovery outcome is recorded");
+    require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 2 &&
+            page.events[1].event_code == static_cast<uint16_t>(event_journal::CommonEvent::OtaRecoveryUnconfirmed) &&
+            page.events[1].reason_code == static_cast<uint16_t>(event_journal::OtaReason::RecoveryUndetermined),
+            "recovery never invents a specific rollback cause");
 }

@@ -1,4 +1,5 @@
 #include "audit_events.hpp"
+#include "event_journal/events.hpp"
 #include "time_service.hpp"
 
 #include <cstdlib>
@@ -135,6 +136,28 @@ void test_ota_append_and_small_page_on_full_journal()
             all.events.size() == AuditStore::kRecordCapacity && all.events.back().ota &&
             all.events.back().ota->attempt_id == 99, "rotation preserves capacity and OTA record");
 }
+
+void test_ota_dedup_matches_legacy_and_distinguishes_event_codes()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize OTA dedup store");
+    AuditRecord legacy;
+    legacy.type = AuditType::System;
+    legacy.result = AuditResultCode::Accepted;
+    legacy.source = AuditSource::Admin;
+    legacy.ota = OtaAuditDetails{77, 100, {}};
+    require(store.append(legacy) == AuditResult::Ok, "persist pre-catalog event");
+    AuditPublisher publisher(store);
+    AuditRecord current = legacy;
+    current.event_code = static_cast<uint16_t>(event_journal::CommonEvent::OtaPrepared);
+    require(publisher.append_ota_once(current), "new catalog retry matches old retained event");
+    current.event_code = static_cast<uint16_t>(event_journal::CommonEvent::OtaConfirmed);
+    require(publisher.append_ota_once(current), "distinct event of same attempt is retained");
+    AuditPage page;
+    require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 2,
+            "dedup keys include event identity and accept legacy records");
+}
 }
 
 int main()
@@ -145,5 +168,6 @@ int main()
     test_pre_sync_queue_record_keeps_unknown_utc_after_first_sync();
     test_ota_audit_metadata_and_idempotent_retry();
     test_ota_append_and_small_page_on_full_journal();
+    test_ota_dedup_matches_legacy_and_distinguishes_event_codes();
     return EXIT_SUCCESS;
 }

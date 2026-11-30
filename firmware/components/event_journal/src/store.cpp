@@ -250,6 +250,11 @@ AuditResult AuditStore::append_once(AuditRecord* event, Matcher matcher, bool* i
         for (const auto& index : records) {
             result = storage_.read(index.offset, existing->bytes.data(), existing->bytes.size());
             if (result != AuditResult::Ok) return result;
+            const auto* bytes = existing->bytes.data();
+            if (get<uint32_t>(bytes, 0) != kRecordMagic || get<uint16_t>(bytes, 4) != kFormatVersion ||
+                get<uint32_t>(bytes, kRecordCrcOffset) != crc32(bytes, kRecordCrcOffset) ||
+                get<uint32_t>(bytes, 12) != epoch_ || get<uint64_t>(bytes, 16) != index.sequence)
+                return AuditResult::Corrupt;
             existing->id = {epoch_, index.sequence};
             if (matcher(*existing, *event)) return AuditResult::Ok;
         }

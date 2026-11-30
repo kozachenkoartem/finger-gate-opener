@@ -100,6 +100,8 @@ returned exactly in this shape (example values vary):
 {
   "id": "7:42",
   "event": "door.opened",
+  "event_code": 32773,
+  "reason_code": 0,
   "source_name": "door_sensor",
   "door_state": "open",
   "elapsed_ms": 123456,
@@ -121,8 +123,14 @@ SSE uses the same common fields, but keeps its existing string `type` and
 ```text
 id: 7:42
 event: door.opened
-data: {"id":"7:42","event":"door.opened","source_name":"door_sensor","door_state":"open","elapsed_ms":123456,"timestamp_ms":1732032000123,"slot":0,"name":"","request_id":"","type":"door","result":"opened","source":4}
+data: {"id":"7:42","event":"door.opened","event_code":32773,"reason_code":0,"source_name":"door_sensor","door_state":"open","elapsed_ms":123456,"timestamp_ms":1732032000123,"slot":0,"name":"","request_id":"","type":"door","result":"opened","source":4}
 ```
+
+REST and SSE also include numeric `event_code` and `reason_code` fields. Their
+stable common values are defined in `firmware/components/event_journal/include/event_journal/events.hpp`;
+Finger Gate codes are defined in `firmware/main/gate_event_catalog.hpp`. A zero
+reason means that no specific reason was recorded. These fields are additive;
+existing event names and the REST/SSE types of legacy fields remain unchanged.
 
 For non-door records `door_state` is `"unknown"`. All event IDs remain opaque;
 the example values are not a schema for constructing cursors.
