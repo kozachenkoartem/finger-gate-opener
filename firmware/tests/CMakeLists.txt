@@ -4,9 +4,13 @@ project(finger_gate_protocol_tests LANGUAGES C CXX)
 
 enable_testing()
 
-add_library(event_journal_core ../components/event_journal/src/store.cpp)
+set(EVENT_JOURNAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/event_journal")
+if(NOT EXISTS "${EVENT_JOURNAL_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "Shared components are missing. Run: git submodule update --init --recursive")
+endif()
+add_library(event_journal_core "${EVENT_JOURNAL_DIR}/src/store.cpp")
 target_compile_features(event_journal_core PUBLIC cxx_std_17)
-target_include_directories(event_journal_core PUBLIC ../components/event_journal/include)
+target_include_directories(event_journal_core PUBLIC "${EVENT_JOURNAL_DIR}/include")
 link_libraries(event_journal_core)
 
 add_executable(r558s_protocol_test

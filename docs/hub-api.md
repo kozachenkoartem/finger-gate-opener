@@ -127,7 +127,7 @@ data: {"id":"7:42","event":"door.opened","event_code":32773,"reason_code":0,"sou
 ```
 
 REST and SSE also include numeric `event_code` and `reason_code` fields. Their
-stable common values are defined in `firmware/components/event_journal/include/event_journal/events.hpp`;
+stable common values are defined in `firmware/shared/esp-device-components/components/event_journal/include/event_journal/events.hpp`;
 Finger Gate codes are defined in `firmware/main/gate_event_catalog.hpp`. A zero
 reason means that no specific reason was recorded. These fields are additive;
 existing event names and the REST/SSE types of legacy fields remain unchanged.

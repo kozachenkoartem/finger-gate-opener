@@ -33,6 +33,12 @@ git clone --recursive --branch v5.5.3 https://github.com/espressif/esp-idf.git ~
 
 ### Сборка и прошивка
 
+После клонирования репозитория загрузите общий компонент журнала:
+
+```sh
+git submodule update --init --recursive
+```
+
 Подключите ESP32-C3 SuperMini к USB-кабелю передачи данных. Определите
 последовательный порт, например `ls /dev/ttyACM* /dev/ttyUSB*`; ниже он указан
 как `<PORT>`.

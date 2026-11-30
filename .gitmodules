@@ -1,0 +1,3 @@
+[submodule "firmware/shared/esp-device-components"]
+	path = firmware/shared/esp-device-components
+	url = https://github.com/kozachenkoartem/esp-device-components.git
