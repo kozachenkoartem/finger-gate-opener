@@ -1,8 +1,8 @@
 #pragma once
 
-#include <cstdint>
+#include "device_web/restart_esp.hpp"
 
 namespace fg {
-enum class OtaRestartCommand : uint32_t { Finalized = 1, Cancel = 2, ResponseSent = 3 };
+using OtaRestartCommand = device_web::RestartCommand;
 void ota_restart_task(void*);
 }

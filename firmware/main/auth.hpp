@@ -1,20 +1,12 @@
 #pragma once
 
 #include "device_auth/service.hpp"
+#include "device_auth/kv_storage.hpp"
 #include "user_store.hpp"
 
 namespace fg {
 using AuthResult = device_auth::AuthResult;
 using Session = device_auth::Session;
-
-class CredentialStorageAdapter final : public device_auth::CredentialStorage {
-public:
-    explicit CredentialStorageAdapter(KeyValueStore& storage) : storage_(storage) {}
-    device_auth::StorageResult load(std::vector<uint8_t>* value) const override;
-    device_auth::StorageResult save(const std::vector<uint8_t>& value) override;
-private:
-    KeyValueStore& storage_;
-};
 
 class AuthService {
 public:
@@ -31,8 +23,9 @@ public:
     { return service_.change_password(token, csrf, password, now_ms); }
     AuthResult logout(const std::string& token, const std::string& csrf, uint64_t now_ms)
     { return service_.logout(token, csrf, now_ms); }
+    device_auth::AuthService& core() { return service_; }
 private:
-    CredentialStorageAdapter storage_;
+    device_auth::KvCredentialStorage storage_;
     device_auth::AuthService service_;
 };
 }

@@ -4,14 +4,22 @@ project(finger_gate_protocol_tests LANGUAGES C CXX)
 
 enable_testing()
 
+set(ESP_IDF_SOURCE_PATH "$ENV{IDF_PATH}" CACHE PATH "ESP-IDF source for the production JSON parser")
+if(NOT EXISTS "${ESP_IDF_SOURCE_PATH}/components/json/cJSON/cJSON.c")
+    message(FATAL_ERROR "Set ESP_IDF_SOURCE_PATH or activate ESP-IDF before configuring host tests")
+endif()
+
 set(EVENT_JOURNAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/event_journal")
 set(DEVICE_TIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_time")
 set(DEVICE_NETWORK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_network")
 set(DEVICE_AUTH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_auth")
 set(DEVICE_OTA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_ota")
+set(DEVICE_STORAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_storage")
+set(DEVICE_WEB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_web")
 if(NOT EXISTS "${EVENT_JOURNAL_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_TIME_DIR}/CMakeLists.txt" OR
    NOT EXISTS "${DEVICE_NETWORK_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_AUTH_DIR}/CMakeLists.txt" OR
-   NOT EXISTS "${DEVICE_OTA_DIR}/CMakeLists.txt")
+   NOT EXISTS "${DEVICE_OTA_DIR}/CMakeLists.txt" OR NOT EXISTS "${DEVICE_STORAGE_DIR}/CMakeLists.txt" OR
+   NOT EXISTS "${DEVICE_WEB_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Shared components are missing. Run: git submodule update --init --recursive")
 endif()
 add_library(event_journal_core "${EVENT_JOURNAL_DIR}/src/store.cpp")
@@ -20,9 +28,9 @@ target_include_directories(event_journal_core PUBLIC "${EVENT_JOURNAL_DIR}/inclu
 add_library(device_time_core "${DEVICE_TIME_DIR}/src/time.cpp")
 target_compile_features(device_time_core PUBLIC cxx_std_17)
 target_include_directories(device_time_core PUBLIC "${DEVICE_TIME_DIR}/include")
-add_library(device_network_core "${DEVICE_NETWORK_DIR}/src/wifi_lifecycle.cpp" "${DEVICE_NETWORK_DIR}/src/wifi_event_gate.cpp")
+add_library(device_network_core "${DEVICE_NETWORK_DIR}/src/wifi_lifecycle.cpp" "${DEVICE_NETWORK_DIR}/src/wifi_event_gate.cpp" "${DEVICE_NETWORK_DIR}/src/persistent_settings.cpp")
 target_compile_features(device_network_core PUBLIC cxx_std_17)
-target_include_directories(device_network_core PUBLIC "${DEVICE_NETWORK_DIR}/include")
+target_include_directories(device_network_core PUBLIC "${DEVICE_NETWORK_DIR}/include" "${DEVICE_STORAGE_DIR}/include")
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 add_library(device_auth_core "${DEVICE_AUTH_DIR}/src/secure_random_host.cpp"
     "${DEVICE_AUTH_DIR}/src/crypto.cpp" "${DEVICE_AUTH_DIR}/src/service.cpp")
@@ -32,7 +40,14 @@ target_link_libraries(device_auth_core PUBLIC OpenSSL::Crypto)
 add_library(device_ota_core "${DEVICE_OTA_DIR}/src/transaction.cpp" "${DEVICE_OTA_DIR}/src/boot_health.cpp" "${DEVICE_OTA_DIR}/src/journal.cpp" "${DEVICE_OTA_DIR}/src/recovery.cpp")
 target_compile_features(device_ota_core PUBLIC cxx_std_17)
 target_include_directories(device_ota_core PUBLIC "${DEVICE_OTA_DIR}/include")
-link_libraries(event_journal_core device_time_core device_network_core device_auth_core device_ota_core)
+add_library(device_storage_core INTERFACE)
+target_include_directories(device_storage_core INTERFACE "${DEVICE_STORAGE_DIR}/include")
+add_library(device_web_core "${DEVICE_WEB_DIR}/src/ota_upload.cpp" "${DEVICE_WEB_DIR}/src/json.cpp" "${DEVICE_WEB_DIR}/src/auth_http.cpp" "${DEVICE_WEB_DIR}/src/network_http.cpp" "${DEVICE_WEB_DIR}/src/restart_esp.cpp")
+target_compile_features(device_web_core PUBLIC cxx_std_17)
+target_include_directories(device_web_core PUBLIC "${DEVICE_WEB_DIR}/include" PRIVATE http_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp")
+target_include_directories(device_web_core PRIVATE "${ESP_IDF_SOURCE_PATH}/components/json/cJSON")
+target_link_libraries(device_web_core PUBLIC device_ota_core device_auth_core device_network_core)
+link_libraries(event_journal_core device_time_core device_network_core device_auth_core device_ota_core device_storage_core device_web_core)
 
 add_executable(r558s_protocol_test
     r558s_protocol_test.cpp
@@ -111,10 +126,6 @@ target_compile_features(door_sensor_test PRIVATE cxx_std_17)
 target_include_directories(door_sensor_test PRIVATE ../main)
 add_test(NAME door_sensor_test COMMAND door_sensor_test)
 
-set(ESP_IDF_SOURCE_PATH "$ENV{IDF_PATH}" CACHE PATH "ESP-IDF source for the production JSON parser")
-if(NOT EXISTS "${ESP_IDF_SOURCE_PATH}/components/json/cJSON/cJSON.c")
-    message(FATAL_ERROR "Set ESP_IDF_SOURCE_PATH or activate ESP-IDF before configuring host tests")
-endif()
 add_library(host_cjson STATIC "${ESP_IDF_SOURCE_PATH}/components/json/cJSON/cJSON.c")
 target_include_directories(host_cjson PUBLIC "${ESP_IDF_SOURCE_PATH}/components/json/cJSON")
 add_executable(api_router_test api_router_test.cpp ../main/api_router.cpp)
@@ -273,4 +284,6 @@ find_program(NODE_EXECUTABLE node)
 if(NODE_EXECUTABLE)
     add_test(NAME web_network_test COMMAND "${NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/web_network_test.mjs" "${CMAKE_CURRENT_SOURCE_DIR}/../web/index.html")
+    add_test(NAME web_style_test COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/web_style_test.mjs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../web/index.html" "${DEVICE_WEB_DIR}/web/device_management.html" "${DEVICE_WEB_DIR}/web/device_style.css")
 endif()

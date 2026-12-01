@@ -10,6 +10,8 @@
 #include "hub_auth.hpp"
 #include "door_sensor.hpp"
 #include "time_service.hpp"
+#include "device_web/auth_http.hpp"
+#include "device_web/network_http.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -20,17 +22,23 @@
 namespace fg {
 struct SseWakeTarget;
 
-class AdminServer {
+class AdminServer : private device_web::NetworkPort {
 public:
     AdminServer(KeyValueStore& storage, Provisioning& provisioning, FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit,
-                  HubAuth& hub_auth, HubCommandLedger& hub_ledger, TimeService& time_service)
-        : storage_(storage), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit), hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), auth_(storage) {}
+                  HubAuth& hub_auth, HubCommandLedger& hub_ledger, TimeService& time_service);
     void start();
 
 private:
     static void task_entry(void* context);
     static esp_err_t handler(httpd_req_t* request);
     static esp_err_t stream_handler(httpd_req_t* request);
+    static void auth_observer(void* context, device_web::AuthEvent event, AuthResult result);
+    std::string maintenance_json() override;
+    bool maintenance_allowed(httpd_req_t* request) override;
+    uint32_t reserve(device_network::NetworkOperation operation, const device_network::WifiCredentials& credentials,
+                     const std::string& password) override;
+    void finish_response(uint32_t id, bool sent) override;
+    void report(bool accepted) override;
     esp_err_t handle(httpd_req_t* request);
     esp_err_t initialize();
     esp_err_t handle_stream(httpd_req_t* request);
@@ -47,6 +55,8 @@ private:
     HubCommandLedger& hub_ledger_;
     TimeService& time_service_;
     AuthService auth_;
+    device_web::AuthHttp auth_http_;
+    device_web::NetworkHttp network_http_;
     TlsIdentity identity_;
     httpd_handle_t server_ = nullptr;
     httpd_handle_t sse_server_ = nullptr;

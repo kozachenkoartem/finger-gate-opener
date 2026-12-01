@@ -1,15 +1,10 @@
 #pragma once
 
-#include "user_store.hpp"
+#include "device_storage/nvs.hpp"
 
 namespace fg {
-
-class NvsKeyValueStore final : public KeyValueStore {
+class NvsKeyValueStore final : public device_storage::NvsStore {
 public:
-    StoreResult initialize();
-    StoreResult get(const std::string& key, std::vector<uint8_t>* value) const override;
-    StoreResult put(const std::string& key, const std::vector<uint8_t>& value) override;
-    StoreResult erase(const std::string& key) override;
+    NvsKeyValueStore() : device_storage::NvsStore("finger_gate") {}
 };
-
 }

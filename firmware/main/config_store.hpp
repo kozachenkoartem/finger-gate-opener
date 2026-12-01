@@ -4,6 +4,7 @@
 #include "door_sensor.hpp"
 #include "gate_pulse.hpp"
 #include "user_store.hpp"
+#include "device_network/persistent_settings.hpp"
 
 namespace fg {
 
@@ -13,7 +14,7 @@ using device_network::valid_ap_password;
 
 class ConfigStore {
 public:
-    explicit ConfigStore(KeyValueStore& storage) : storage_(storage) {}
+    explicit ConfigStore(KeyValueStore& storage);
 
     StoreResult save_wifi(const WifiCredentials& credentials);
     StoreResult load_wifi(WifiCredentials* credentials) const;
@@ -26,6 +27,8 @@ public:
 
 private:
     KeyValueStore& storage_;
+    device_network::StorageFaultLatch network_latch_;
+    mutable device_network::PersistentSettings network_;
 };
 
 }

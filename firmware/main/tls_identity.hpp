@@ -12,8 +12,6 @@ public:
     const std::vector<uint8_t>& private_key() const { return key_; }
 
 private:
-    bool generate(const std::string& hostname);
-    bool validate() const;
     std::vector<uint8_t> certificate_;
     std::vector<uint8_t> key_;
 };

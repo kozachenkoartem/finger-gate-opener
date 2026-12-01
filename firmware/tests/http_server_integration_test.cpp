@@ -10,6 +10,7 @@
 #include "ota_target_esp.hpp"
 #include "ota_restart_coordinator.hpp"
 #include "ota_restart_safety.hpp"
+#include "device_web/default_page.hpp"
 #include "esp_https_server.h"
 #include "esp_app_desc.h"
 #include "esp_image_format.h"
@@ -32,6 +33,7 @@ std::vector<TickType_t> waits;
 void (*task_entry)(void*) = nullptr;
 void* task_context = nullptr;
 std::map<std::pair<std::string, httpd_method_t>, esp_err_t (*)(httpd_req_t*)> registered_handlers;
+unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0;
 }
 
 size_t httpd_req_get_hdr_value_len(httpd_req_t* req, const char* name) { return req->headers[name].size(); }
@@ -46,7 +48,7 @@ int httpd_req_recv(httpd_req_t* req, char* dst, size_t n) {
 int httpd_req_to_sockfd(httpd_req_t*) { return -1; }
 esp_err_t httpd_resp_set_hdr(httpd_req_t* req, const char* n, const char* v) { req->response_headers[n] = v; return ESP_OK; }
 esp_err_t httpd_resp_set_status(httpd_req_t* req, const char* s) { req->status = s; return ESP_OK; }
-esp_err_t httpd_resp_set_type(httpd_req_t*, const char*) { return ESP_OK; }
+esp_err_t httpd_resp_set_type(httpd_req_t* req, const char* type) { req->response_type = type; return ESP_OK; }
 esp_err_t httpd_resp_send(httpd_req_t* req, const char* s, long n) {
     if (s && n > 0) req->response.assign(s, n);
     if (req->block_send) task_entry(task_context);
@@ -54,9 +56,15 @@ esp_err_t httpd_resp_send(httpd_req_t* req, const char* s, long n) {
 }
 esp_err_t httpd_resp_send_chunk(httpd_req_t*, const char*, long) { return ESP_OK; }
 esp_err_t httpd_resp_sendstr_chunk(httpd_req_t*, const char*) { return ESP_OK; }
-esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t*) { *server = reinterpret_cast<void*>(1); return ESP_OK; }
+esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t* config) {
+    ++started_servers;
+    if (started_servers == 1) admin_route_limit = config->httpd.max_uri_handlers;
+    *server = reinterpret_cast<void*>(static_cast<uintptr_t>(started_servers));
+    return ESP_OK;
+}
 esp_err_t httpd_ssl_stop(httpd_handle_t) { return ESP_OK; }
-esp_err_t httpd_register_uri_handler(httpd_handle_t, const httpd_uri_t* uri) {
+esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t* uri) {
+    if (server == reinterpret_cast<void*>(1) && ++admin_route_count > admin_route_limit) return ESP_FAIL;
     registered_handlers[{uri->uri, uri->method}] = uri->handler;
     return ESP_OK;
 }
@@ -105,6 +113,7 @@ int mbedtls_sha256_update(mbedtls_sha256_context*, const unsigned char*, size_t)
 int mbedtls_sha256_finish(mbedtls_sha256_context*, unsigned char* digest) { std::memset(digest, 1, 32); return 0; }
 extern "C" const unsigned char _binary_index_html_start[] = {0};
 extern "C" const unsigned char _binary_index_html_end[] = {0};
+namespace device_web { std::string_view default_stylesheet() { return "body{color:white}"; } }
 
 namespace r558s { Driver::Driver(uart_port_t port, int tx, int rx, int baud) : port_(port), tx_gpio_(tx), rx_gpio_(rx), baud_rate_(baud) {} }
 namespace device_network {
@@ -211,6 +220,9 @@ int main() {
     task_entry(task_context);
     require(!registered_handlers.empty(), "HTTP routes registered");
     cancelled_tasks = 0;
+    auto css = request(HTTP_GET, "/device/style.css");
+    require(send(server, css) == ESP_OK && css.response_type == "text/css; charset=utf-8" && !css.response.empty(),
+            "shared stylesheet is accessible before login");
     auto missing = request(HTTP_GET, "/api/session");
     require(send(server, missing) == ESP_OK && missing.status == "401 Unauthorized", "no session rejected");
 

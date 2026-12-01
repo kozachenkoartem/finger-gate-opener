@@ -6,18 +6,12 @@
 #include <vector>
 
 #include "finger_gate_model.hpp"
+#include "device_storage/kv.hpp"
 
 namespace fg {
 
-enum class StoreResult : uint8_t { Ok, NotFound, Corrupt, Failed };
-
-class KeyValueStore {
-public:
-    virtual ~KeyValueStore() = default;
-    virtual StoreResult get(const std::string& key, std::vector<uint8_t>* value) const = 0;
-    virtual StoreResult put(const std::string& key, const std::vector<uint8_t>& value) = 0;
-    virtual StoreResult erase(const std::string& key) = 0;
-};
+using StoreResult = device_storage::Result;
+using KeyValueStore = device_storage::KeyValueStore;
 
 class MemoryKeyValueStore final : public KeyValueStore {
 public:

@@ -32,7 +32,7 @@ int xTaskNotifyWait(unsigned, unsigned, unsigned* command, TickType_t timeout)
 void vTaskDelete(void*) { ++cancelled; }
 void vTaskDelay(TickType_t ticks) { require(ticks == pdMS_TO_TICKS(1000)); ++drain_delays; }
 void esp_restart() { require(prepared == 1); ++restarts; }
-namespace fg { void ota_prepare_safe_restart_until_ready() { ++prepared; } }
+namespace fg { bool ota_prepare_safe_restart() { ++prepared; return true; } }
 
 int main()
 {

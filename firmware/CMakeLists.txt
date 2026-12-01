@@ -5,7 +5,10 @@ if(NOT EXISTS "${SHARED_COMPONENTS_DIR}/event_journal/CMakeLists.txt" OR
    NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_time/CMakeLists.txt" OR
    NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_network/CMakeLists.txt" OR
    NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_auth/CMakeLists.txt" OR
-   NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_ota/CMakeLists.txt")
+   NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_ota/CMakeLists.txt" OR
+   NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_storage/CMakeLists.txt" OR
+   NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_tls/CMakeLists.txt" OR
+   NOT EXISTS "${SHARED_COMPONENTS_DIR}/device_web/CMakeLists.txt")
     message(FATAL_ERROR "Shared components are missing. Run: git submodule update --init --recursive")
 endif()
 list(APPEND EXTRA_COMPONENT_DIRS "${SHARED_COMPONENTS_DIR}")

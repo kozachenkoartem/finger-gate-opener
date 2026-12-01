@@ -1,6 +1,7 @@
 #pragma once
 
 #include "device_ota/journal.hpp"
+#include "device_ota/kv_storage.hpp"
 #include "user_store.hpp"
 
 namespace fg {
@@ -14,7 +15,7 @@ inline constexpr device_ota::JournalPolicy kOtaJournalPolicy{0x1d0000, 0x10, 0x1
 OtaRecoveryAction ota_recovery_action(const OtaJournalEntry& entry, uint8_t running_subtype,
                                       uint8_t selected_subtype, OtaBootState target_state);
 
-class OtaJournal final : private device_ota::JournalStorage {
+class OtaJournal final {
 public:
     explicit OtaJournal(KeyValueStore& storage) : OtaJournal(storage, boot_latch()) {}
     OtaJournal(KeyValueStore& storage, OtaJournalFaultLatch& latch);
@@ -26,10 +27,7 @@ public:
     device_ota::Journal& core() { return journal_; }
 private:
     static OtaJournalFaultLatch& boot_latch();
-    device_ota::StorageResult read(std::vector<uint8_t>* bytes) const override;
-    device_ota::StorageResult write(const std::vector<uint8_t>& bytes) override;
-    device_ota::StorageResult erase() override;
-    KeyValueStore& storage_;
+    device_ota::KvJournalStorage storage_;
     device_ota::Journal journal_;
 };
 }

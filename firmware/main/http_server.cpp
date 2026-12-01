@@ -1,5 +1,4 @@
 #include "http_server.hpp"
-#include "ota_network_lease.hpp"
 #include "api_router.hpp"
 #include "audit_event_format.hpp"
 #include "ota_boot_guard.hpp"
@@ -8,6 +7,9 @@
 #include "ota_transaction.hpp"
 #include "ota_restart_safety.hpp"
 #include "ota_restart_coordinator.hpp"
+#include "device_web/ota_upload.hpp"
+#include "device_web/mdns_esp.hpp"
+#include "device_web/default_page.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -58,6 +60,28 @@ extern const unsigned char kPageStart[] asm("_binary_index_html_start");
 extern const unsigned char kPageEnd[] asm("_binary_index_html_end");
 
 uint64_t now_ms() { return esp_timer_get_time() / 1000; }
+
+class GateOtaPort final : public device_web::OtaPort {
+public:
+    GateOtaPort(Provisioning& provisioning, FingerprintTask& fingerprints, OtaTarget& target)
+        : provisioning_(provisioning), fingerprints_(fingerprints), target_(target) {}
+    bool pending_verification() override { return ota_boot_guard_pending(); }
+    bool acquire_hold() override { return provisioning_.begin_ota(); }
+    void release_hold() override { provisioning_.end_ota(); }
+    device_ota::OtaTarget& ota_target() override { return target_; }
+    uint64_t now_ms() override { return static_cast<uint64_t>(esp_timer_get_time() / 1000); }
+    void inhibit(bool state) override { fingerprints_.inhibit_gate(state); }
+    bool start_restart() override { return xTaskCreate(ota_restart_task, "ota_restart", kOtaRestartStack, nullptr, 4, &restart_) == pdPASS; }
+    void cancel_restart() override { notify(OtaRestartCommand::Cancel); }
+    void finalized() override { notify(OtaRestartCommand::Finalized); }
+    void response_finished() override { notify(OtaRestartCommand::ResponseSent); }
+private:
+    void notify(OtaRestartCommand command) { xTaskNotify(restart_, static_cast<uint32_t>(command), eSetValueWithOverwrite); }
+    Provisioning& provisioning_;
+    FingerprintTask& fingerprints_;
+    OtaTarget& target_;
+    TaskHandle_t restart_ = nullptr;
+};
 
 bool request_from_ap_subnet(httpd_req_t* request)
 {
@@ -113,17 +137,30 @@ esp_err_t auth_response(httpd_req_t* request, AuthResult result)
     return ESP_FAIL;
 }
 
-void clear_cookie(httpd_req_t* request)
-{
-    httpd_resp_set_hdr(request, "Set-Cookie", "__Host-fg_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0");
 }
 
-std::string session_json(const Session& session)
-{
-    return "{\"csrf\":\"" + session.csrf + "\",\"password_change_required\":" +
-        (session.password_change_required ? "true}" : "false}");
-}
+AdminServer::AdminServer(KeyValueStore& storage, Provisioning& provisioning, FingerprintTask& fingerprints,
+                         DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
+                         HubCommandLedger& hub_ledger, TimeService& time_service)
+    : storage_(storage), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
+      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), auth_(storage),
+      auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
+      network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"}) {}
 
+std::string AdminServer::maintenance_json() { return provisioning_.maintenance_json(); }
+bool AdminServer::maintenance_allowed(httpd_req_t* request) { return provisioning_.ap_active() && request_from_ap_subnet(request); }
+uint32_t AdminServer::reserve(device_network::NetworkOperation operation, const device_network::WifiCredentials& credentials,
+                              const std::string& password) { return provisioning_.reserve(operation, credentials, password); }
+void AdminServer::finish_response(uint32_t id, bool sent) { provisioning_.finish_response(id, sent); }
+void AdminServer::report(bool accepted) { publish(AuditType::Network, accepted ? AuditResultCode::Accepted : AuditResultCode::Failed); }
+
+void AdminServer::auth_observer(void* context, device_web::AuthEvent event, AuthResult result)
+{
+    const auto successful = result == AuthResult::Ok;
+    const bool authentication = event == device_web::AuthEvent::Login || event == device_web::AuthEvent::Denied;
+    const auto code = successful ? (authentication ? AuditResultCode::Granted : AuditResultCode::Accepted)
+                                 : (authentication ? AuditResultCode::Rejected : AuditResultCode::Failed);
+    static_cast<AdminServer*>(context)->publish(AuditType::Authentication, code);
 }
 
 struct SseWakeTarget {
@@ -198,7 +235,7 @@ esp_err_t AdminServer::initialize()
     config.prvtkey_len = identity_.private_key().size();
     ESP_RETURN_ON_ERROR(httpd_ssl_start(&server_, &config), kLogTag, "TLS server start failed");
     struct Route { const char* uri; httpd_method_t method; };
-    for (const Route route : {Route{"/", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
+    for (const Route route : {Route{"/", HTTP_GET}, {"/device/style.css", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
                             {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
                             {"/api/wifi", HTTP_POST}, {"/api/acknowledge", HTTP_POST},
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
@@ -251,10 +288,7 @@ esp_err_t AdminServer::initialize()
     }
     ESP_LOGI(kLogTag, "HTTPS ready: https://%s.local/ (or device IP)", provisioning_.hostname().c_str());
     // Объявляем только реально работающий HTTPS-сервис, один раз на загрузку.
-    esp_err_t result = mdns_init();
-    if (result == ESP_OK) result = mdns_hostname_set(provisioning_.hostname().c_str());
-    if (result == ESP_OK) result = mdns_instance_name_set("Finger Gate");
-    if (result == ESP_OK) result = mdns_service_add(nullptr, "_https", "_tcp", 443, nullptr, 0);
+    const esp_err_t result = device_web::announce_https(provisioning_.hostname(), "Finger Gate", 443);
     if (result != ESP_OK) ESP_LOGE(kLogTag, "mDNS unavailable: %s; HTTPS still accessible by IP", esp_err_to_name(result));
     return ESP_OK;
 }
@@ -368,63 +402,11 @@ esp_err_t AdminServer::handle_stream(httpd_req_t* request)
 
 esp_err_t AdminServer::handle_ota_upload(httpd_req_t* request)
 {
-    const auto reject = [request](const char* status, const char* message) {
-        httpd_resp_set_hdr(request, "Connection", "close");
-        json_response(request, status, message);
-        return ESP_FAIL;
-    };
-    if (ota_boot_guard_pending())
-        return reject("403 Forbidden", "{\"error\":\"OTA requires validated firmware\"}");
-    if (header(request, "Content-Type") != "application/octet-stream" ||
-        !header(request, "Transfer-Encoding").empty() || request->content_len <= 0 ||
-        static_cast<size_t>(request->content_len) > OtaTransaction::kMaximumSize)
-        return reject("400 Bad Request", "{\"error\":\"Expected a bounded raw firmware image\"}");
-    if (!provisioning_.begin_ota())
-        return reject("409 Conflict", "{\"error\":\"Network transition or OTA operation in progress\"}");
-
-    OtaLeaseGuard lease([this] { provisioning_.end_ota(); });
-
-    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[kOtaBufferSize]);
     EspOtaTarget target(storage_, audit_);
-    OtaTransaction transaction(target);
-    if (!buffer || transaction.begin(request->content_len) != OtaTransactionResult::Ok) {
-        return reject("503 Service Unavailable", "{\"error\":\"OTA storage unavailable\"}");
-    }
-    const uint64_t started = now_ms();
-    uint64_t last_progress = started;
-    while (transaction.received() < static_cast<size_t>(request->content_len)) {
-        const auto now = now_ms();
-        if (now - started >= kOtaTotalTimeoutMs || now - last_progress >= kOtaIdleTimeoutMs) {
-            return reject("408 Request Timeout", "{\"error\":\"OTA upload timed out\"}");
-        }
-        const auto remaining = static_cast<size_t>(request->content_len) - transaction.received();
-        const int received = httpd_req_recv(request, reinterpret_cast<char*>(buffer.get()), std::min(remaining, kOtaBufferSize));
-        if (received == HTTPD_SOCK_ERR_TIMEOUT) continue;
-        if (received <= 0 || transaction.write(buffer.get(), static_cast<size_t>(received)) != OtaTransactionResult::Ok) {
-            return ESP_FAIL;
-        }
-        last_progress = now_ms();
-    }
-
-    TaskHandle_t restart = nullptr;
-    fingerprints_.inhibit_gate(true);
-    if (xTaskCreate(ota_restart_task, "ota_restart", kOtaRestartStack, nullptr, 4, &restart) != pdPASS) {
-        fingerprints_.inhibit_gate(false);
-        return reject("503 Service Unavailable", "{\"error\":\"Restart coordinator unavailable\"}");
-    }
-    const auto outcome = transaction.finish();
-    if (outcome != OtaTransactionResult::RestartRequired && outcome != OtaTransactionResult::RestartRequiredUncertain) {
-        xTaskNotify(restart, static_cast<uint32_t>(OtaRestartCommand::Cancel), eSetValueWithOverwrite);
-        fingerprints_.inhibit_gate(false);
-        return reject("400 Bad Request", "{\"error\":\"Firmware validation or preparation failed\"}");
-    }
-    lease.keep_until_restart();
-    xTaskNotify(restart, static_cast<uint32_t>(OtaRestartCommand::Finalized), eSetValueWithOverwrite);
-    const auto sent = json_response(request, "202 Accepted", outcome == OtaTransactionResult::RestartRequired ?
-        "{\"status\":\"restarting\",\"selection\":\"selected\"}" :
-        "{\"status\":\"restarting\",\"selection\":\"unknown\"}");
-    xTaskNotify(restart, static_cast<uint32_t>(OtaRestartCommand::ResponseSent), eSetValueWithOverwrite);
-    return sent;
+    GateOtaPort port(provisioning_, fingerprints_, target);
+    const device_web::OtaUploadConfig config{OtaTransaction::kMaximumSize, kOtaBufferSize, kMaxHeader,
+                                              kOtaTotalTimeoutMs, kOtaIdleTimeoutMs};
+    return device_web::handle_ota_upload(request, port, config);
 }
 
 esp_err_t AdminServer::handle(httpd_req_t* request)
@@ -439,8 +421,13 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
     const std::string query = query_start == std::string::npos ? "" : uri.substr(query_start + 1);
     if (path == "/") {
         httpd_resp_set_type(request, "text/html; charset=utf-8");
-        httpd_resp_set_hdr(request, "Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+        httpd_resp_set_hdr(request, "Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
         return httpd_resp_send(request, reinterpret_cast<const char*>(kPageStart), kPageEnd - kPageStart);
+    }
+    if (path == "/device/style.css" && request->method == HTTP_GET) {
+        const auto stylesheet = device_web::default_stylesheet();
+        httpd_resp_set_type(request, "text/css; charset=utf-8");
+        return httpd_resp_send(request, stylesheet.data(), stylesheet.size());
     }
     const bool hub_api = path.rfind("/api/v1/", 0) == 0;
     if (hub_api) {
@@ -456,6 +443,8 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             return json_response(request, access == HubAuthResult::Malformed ? "400 Bad Request" : "401 Unauthorized", "{\"error\":\"Invalid Bearer token\"}");
         }
     }
+    if (!hub_api && device_web::AuthHttp::handles(path)) return auth_http_.handle(request, path, now_ms());
+    if (!hub_api && device_web::NetworkHttp::handles(path)) return network_http_.handle(request, path, now_ms());
     const bool mutation = request->method == HTTP_POST || request->method == HTTP_DELETE;
     if (mutation && request->method == HTTP_POST) {
         const std::string origin = header(request, "Origin");
@@ -464,12 +453,9 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             return json_response(request, "403 Forbidden", "{\"error\":\"Cross-origin request denied\"}");
         }
     }
-    const std::string token = session_cookie_token(header(request, "Cookie"));
-    const std::string csrf = header(request, "X-CSRF-Token");
     Session session;
-    if (!hub_api && path != "/api/login") {
-        const bool allow_change = path == "/api/session" || path == "/api/password" || path == "/api/logout";
-        const AuthResult access = auth_.authorize(token, csrf, mutation, allow_change, now_ms(), &session);
+    if (!hub_api) {
+        const AuthResult access = auth_http_.authorize(request, mutation, false, now_ms(), &session);
         if (access != AuthResult::Ok) {
             publish(AuditType::Authentication, AuditResultCode::Rejected);
             return auth_response(request, access);
@@ -491,11 +477,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             received += count;
         }
         std::vector<std::string> allowed;
-        if (path == "/api/login") allowed = {"username", "password"};
         if (path == "/api/v1/gate/open") allowed = {"request_id"};
-        if (path == "/api/password") allowed = {"new_password"};
-        if (path == "/api/wifi") allowed = {"ssid", "password"};
-        if (path == "/api/network/ap-password") allowed = {"password"};
         if (path == "/api/enrollment/start") allowed = {"name"};
         if (path == "/api/enrollment/cancel") allowed = {"operation_id"};
         if (path == "/api/users/rename") allowed = {"slot", "name"};
@@ -602,16 +584,6 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         }
         return json_response(request, "202 Accepted", "{\"request_id\":" + json_quote(request_id) + ",\"state\":\"accepted\"}");
     }
-    if (path == "/api/login") {
-        const AuthResult result = auth_.login(fields["username"], fields["password"], now_ms(), &session);
-        ESP_LOGI(kLogTag, "Audit: login result %d", static_cast<int>(result));
-        publish(AuditType::Authentication, result == AuthResult::Ok ? AuditResultCode::Granted : AuditResultCode::Rejected);
-        if (result != AuthResult::Ok) return auth_response(request, result);
-        const std::string cookie = std::string(kSessionCookie) + "=" + session.token + "; Path=/; Secure; HttpOnly; SameSite=Strict";
-        httpd_resp_set_hdr(request, "Set-Cookie", cookie.c_str());
-        return json_response(request, "200 OK", session_json(session));
-    }
-    if (path == "/api/session") return json_response(request, "200 OK", session_json(session));
     if (path == "/api/ota/baseline") {
         if (!ota_boot_guard_baseline_ready() || !provisioning_.begin_ota())
             return json_response(request, "403 Forbidden", "{\"error\":\"Healthy firmware and stable network required\"}");
@@ -648,8 +620,6 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             ",\"pending_verification\":" + (ota_boot_guard_pending() ? "true}" : "false}"));
     }
     if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_));
-    if (path == "/api/maintenance" && request->method == HTTP_GET)
-        return json_response(request, "200 OK", provisioning_.maintenance_json());
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
     if (path == "/api/gate-pulse" && request->method == HTTP_GET)
         return json_response(request, "200 OK", fingerprints_.gate_pulse_json());
@@ -704,46 +674,6 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         const CommandReceipt receipt = fingerprints_.submit(command);
         if (!receipt.id) return json_response(request, "503 Service Unavailable", "{\"error\":\"Fingerprint command queue is full or unavailable\"}");
         return json_response(request, "202 Accepted", "{\"command_id\":" + std::to_string(receipt.id) + "}");
-    }
-    if (path == "/api/password") {
-        const AuthResult result = auth_.change_password(token, csrf, fields["new_password"], now_ms());
-        ESP_LOGI(kLogTag, "Audit: password replacement result %d", static_cast<int>(result));
-        publish(AuditType::Authentication, result == AuthResult::Ok ? AuditResultCode::Accepted : AuditResultCode::Failed);
-        if (result == AuthResult::Ok) clear_cookie(request);
-        return auth_response(request, result);
-    }
-    if (path == "/api/logout") {
-        const AuthResult result = auth_.logout(token, csrf, now_ms());
-        publish(AuditType::Authentication, result == AuthResult::Ok ? AuditResultCode::Accepted : AuditResultCode::Failed);
-        if (result == AuthResult::Ok) clear_cookie(request);
-        return auth_response(request, result);
-    }
-    if (path == "/api/wifi" || path == "/api/acknowledge" || path == "/api/network/recovery" ||
-        path == "/api/network/ap-password" || path == "/api/maintenance") {
-        const auto operation = path == "/api/wifi" ? NetworkOperation::Configure :
-            path == "/api/acknowledge" ? NetworkOperation::Acknowledge :
-            path == "/api/network/recovery" ? NetworkOperation::Recovery :
-            path == "/api/network/ap-password" ? NetworkOperation::ApPassword :
-            request->method == HTTP_POST ? NetworkOperation::MaintenanceStart : NetworkOperation::MaintenanceStop;
-        if ((operation == NetworkOperation::MaintenanceStart || operation == NetworkOperation::MaintenanceStop) &&
-            (!provisioning_.ap_active() || !request_from_ap_subnet(request)))
-            return json_response(request, "403 Forbidden", "{\"error\":\"Maintenance mode requires the active FingerGate access point\"}");
-        const WifiCredentials credentials = operation == NetworkOperation::Configure ? WifiCredentials{fields["ssid"], fields["password"]} : WifiCredentials{};
-        if ((operation == NetworkOperation::Configure && !valid_wifi_credentials(credentials)) ||
-            (operation == NetworkOperation::ApPassword && !valid_ap_password(fields["password"]))) {
-            publish(AuditType::Network, AuditResultCode::Failed);
-            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid Wi-Fi settings; AP password must be 8 to 63 printable ASCII bytes\"}");
-        }
-        const uint32_t id = provisioning_.reserve(operation, credentials,
-            operation == NetworkOperation::ApPassword ? fields["password"] : "");
-        if (!id) {
-            publish(AuditType::Network, AuditResultCode::Failed);
-            return json_response(request, "503 Service Unavailable", "{\"error\":\"Network operation busy or unavailable in current state\"}");
-        }
-        publish(AuditType::Network, AuditResultCode::Accepted);
-        const esp_err_t sent = json_response(request, "202 Accepted", "{\"command_id\":" + std::to_string(id) + "}");
-        provisioning_.finish_response(id, sent == ESP_OK);
-        return sent;
     }
     return json_response(request, "404 Not Found", "{\"error\":\"Unknown endpoint\"}");
 }
