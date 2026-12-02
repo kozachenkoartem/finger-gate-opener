@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const source = fs.readFileSync(new URL('../web/finger_gate_extension.js', import.meta.url), 'utf8');
+const nodes = new Map();
+class Element {
+  constructor(id) { this.id=id;this.textContent='';this.value='';this.children=[];this.hidden=false;this.disabled=false;this.elements={}; }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children=children; }
+  contains() { return false; }
+  setAttribute() {}
+  set innerHTML(value) {
+    assert.ok(!value.includes('<img'), 'project template contains no injected value');
+    for (const match of value.matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1],new Element(match[1]));
+    nodes.get('fgPulse').elements.milliseconds = new Element('milliseconds');
+    nodes.get('fgDoor').elements.enabled = {checked:false};
+    nodes.get('fgDoor').elements.contact = {value:'nc'};
+  }
+}
+const document={getElementById:id=>nodes.get(id),createElement:tag=>new Element(tag),activeElement:null};
+const malicious='<img src=x onerror=alert(1)>';
+let door={ready:true,enabled:false,contact:'nc',state:'closed',command_boot_id:44,command_receipts:[],oldest_retained_command_id:0};
+let scheduled;
+const call=async(path)=>{
+  if(path==='/api/fingerprints')return {ready:true,users:[{slot:1,name:malicious,role:'User',active:true}],quarantined:[],enrollment:{active:false}};
+  if(path==='/api/status')return {door};
+  if(path==='/api/door-sensor')return {command_id:12,command_boot_id:44};
+  if(path==='/api/hub/token')return {token:'test-token'};
+  return {};
+};
+const messages=[];
+const context=vm.createContext({document,setTimeout:callback=>{scheduled=callback;return 1;},clearTimeout:()=>{},confirm:()=>true,console});
+vm.runInContext(source,context);
+const root=new Element('root');
+const cleanup=context.deviceExtension(root,call,message=>messages.push(message));
+await new Promise(resolve=>setImmediate(resolve));
+assert.match(nodes.get('fgUsers').children[0].children[0].textContent,/^Slot 1 — <img src=x onerror=alert\(1\)>/);
+assert.equal(nodes.get('fgUsers').children[0].children.length,5,'name remains text and input value');
+nodes.get('fgDoor').elements.enabled.checked=true;
+nodes.get('fgDoor').elements.contact.value='no';
+nodes.get('fgDoor').oninput();
+await nodes.get('fgDoor').onsubmit({preventDefault(){},target:nodes.get('fgDoor')});
+assert.equal(nodes.get('fgDoor').elements.enabled.checked,true,'pending contact change is preserved');
+assert.equal(nodes.get('fgDoor').elements.contact.value,'no','pending contact type is preserved');
+door={...door,enabled:true,contact:'no',command_receipts:[{id:12,result:'ok'}],oldest_retained_command_id:12};
+await scheduled();
+await new Promise(resolve=>setImmediate(resolve));
+assert.match(messages.at(-1),/Contact settings applied/);
+assert.match(nodes.get('fgDoorStatus').textContent,/sensor ready.*storage available/);
+await nodes.get('fgHubCreate').onclick();
+assert.equal(nodes.get('fgHubToken').value,'test-token');
+cleanup();
+assert.equal(nodes.get('fgHubToken').value,'','token cleared on logout');

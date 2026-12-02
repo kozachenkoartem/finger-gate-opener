@@ -8,7 +8,7 @@
 #include "event_journal/store.hpp"
 
 #ifdef ESP_PLATFORM
-#include "esp_partition.h"
+#include "event_journal/esp_storage.hpp"
 #endif
 
 namespace fg {
@@ -63,6 +63,7 @@ public:
 
     explicit AuditStore(AuditStorage& storage) : journal_(storage) {}
 
+    bool ready() const { return journal_.ready(); }
     AuditResult initialize();
     AuditResult append(AuditRecord event);
     AuditResult append_with_record(AuditRecord* event);
@@ -75,18 +76,7 @@ private:
 };
 
 #ifdef ESP_PLATFORM
-class EspAuditStorage final : public AuditStorage {
-public:
-    EspAuditStorage();
-
-    size_t size() const override;
-    AuditResult read(size_t offset, void* data, size_t size) const override;
-    AuditResult write(size_t offset, const void* data, size_t size) override;
-    AuditResult erase(size_t offset, size_t size) override;
-
-private:
-    const ::esp_partition_t* partition_ = nullptr;
-};
+using EspAuditStorage = event_journal::EspStorage;
 #endif
 
 }

@@ -330,6 +330,8 @@ void test_close_during_replay_registration_discards_stale_subscription()
 void test_sse_frame_handles_a_maximum_length_request_id()
 {
     AuditRecord record = event(1);
+    record.type = AuditType::Gate;
+    record.source = AuditSource::Hub;
     record.request_id.fill('a');
     const std::string frame = AuditEventStream::sse_frame(record);
     require(frame.find(std::string(64, 'a')) != std::string::npos, "maximum request ID is emitted without reading past its field");

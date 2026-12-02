@@ -111,9 +111,12 @@ void mbedtls_sha256_free(mbedtls_sha256_context*) {}
 int mbedtls_sha256_starts(mbedtls_sha256_context*, int) { return 0; }
 int mbedtls_sha256_update(mbedtls_sha256_context*, const unsigned char*, size_t) { return 0; }
 int mbedtls_sha256_finish(mbedtls_sha256_context*, unsigned char* digest) { std::memset(digest, 1, 32); return 0; }
-extern "C" const unsigned char _binary_index_html_start[] = {0};
-extern "C" const unsigned char _binary_index_html_end[] = {0};
-namespace device_web { std::string_view default_stylesheet() { return "body{color:white}"; } }
+extern "C" const unsigned char _binary_finger_gate_extension_js_start[] = {0};
+extern "C" const unsigned char _binary_finger_gate_extension_js_end[] = {0};
+namespace device_web {
+std::string_view default_stylesheet() { return "body{color:white}"; }
+std::string_view default_page() { return "<html>common shell</html>"; }
+}
 
 namespace r558s { Driver::Driver(uart_port_t port, int tx, int rx, int baud) : port_(port), tx_gpio_(tx), rx_gpio_(rx), baud_rate_(baud) {} }
 namespace device_network {
@@ -194,7 +197,8 @@ std::string json_string(const std::string& body, const std::string& key)
 
 esp_err_t send(fg::AdminServer& server, httpd_req_t& req)
 {
-    const auto handler = registered_handlers.find({req.uri, req.method});
+    const std::string uri = req.uri;
+    const auto handler = registered_handlers.find({uri.substr(0, uri.find('?')), req.method});
     require(handler != registered_handlers.end(), "HTTP route registered");
     req.user_ctx = &server;
     return handler->second(&req);
@@ -219,17 +223,24 @@ int main() {
     require(task_entry != nullptr, "HTTP startup task created");
     task_entry(task_context);
     require(!registered_handlers.empty(), "HTTP routes registered");
+    auto shell = request(HTTP_GET, "/");
+    require(send(server, shell) == ESP_OK && shell.response == "<html>common shell</html>", "shared shell is served");
     cancelled_tasks = 0;
     auto css = request(HTTP_GET, "/device/style.css");
     require(send(server, css) == ESP_OK && css.response_type == "text/css; charset=utf-8" && !css.response.empty(),
             "shared stylesheet is accessible before login");
     auto missing = request(HTTP_GET, "/api/session");
     require(send(server, missing) == ESP_OK && missing.status == "401 Unauthorized", "no session rejected");
+    auto private_events = request(HTTP_GET, "/api/device/events");
+    require(send(server, private_events) == ESP_OK && private_events.status == "401 Unauthorized", "journal requires session");
 
     auto login = request(HTTP_POST, "/api/login", "{\"username\":\"admin\",\"password\":\"admin\"}");
     require(send(server, login) == ESP_OK && login.status == "200 OK", "bootstrap login accepted");
     auto cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     auto csrf = json_string(login.response, "csrf");
+    auto required_journal = request(HTTP_GET, "/api/device/events", {}, cookie);
+    require(send(server, required_journal) == ESP_OK && required_journal.status == "403 Forbidden",
+            "bootstrap credentials require password change before journal access");
     auto required_change = request(HTTP_POST, "/api/ota/upload", "xx", cookie, csrf);
     required_change.headers["Content-Type"] = "application/octet-stream";
     require(send(server, required_change) == ESP_OK && required_change.status == "403 Forbidden" && !hold,
@@ -246,6 +257,27 @@ int main() {
     require(send(server, login) == ESP_OK && login.status == "200 OK", "new password accepted");
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
+    auto cross_delete = request(HTTP_DELETE, "/api/hub/token", {}, cookie, csrf);
+    cross_delete.headers["Origin"] = "https://other.example";
+    require(send(server, cross_delete) == ESP_OK && cross_delete.status == "403 Forbidden", "cross-origin DELETE denied");
+    fg::AuditRecord known_event;
+    known_event.type = fg::AuditType::Access;
+    known_event.event_code = 0x8001;
+    const std::string unsafe_name = "\"<img onerror=alert(1)>";
+    std::copy(unsafe_name.begin(), unsafe_name.end(), known_event.name.begin());
+    require(audit.append(known_event), "append known event");
+    fg::AuditRecord unknown_event = known_event;
+    unknown_event.event_code = 0xeeee;
+    unknown_event.name.fill(0);
+    const std::string secret = "unknown-sensitive-field";
+    std::copy(secret.begin(), secret.end(), unknown_event.name.begin());
+    require(audit.append(unknown_event), "append unknown event");
+    auto events = request(HTTP_GET, "/api/device/events", {}, cookie);
+    require(send(server, events) == ESP_OK && events.status == "200 OK" &&
+            events.response.find("\\\"<img") != std::string::npos && events.response.find(secret) == std::string::npos,
+            "journal escapes known fields and redacts unknown fields");
+    auto bad_cursor = request(HTTP_GET, "/api/device/events?after=1:1&secret=value", {}, cookie);
+    require(send(server, bad_cursor) == ESP_OK && bad_cursor.status == "400 Bad Request", "journal rejects malformed cursor");
     clock_ms += 15 * 60 * 1000;
     auto expired = request(HTTP_GET, "/api/session", {}, cookie);
     require(send(server, expired) == ESP_OK && expired.status == "401 Unauthorized", "idle session expires");

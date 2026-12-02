@@ -12,6 +12,8 @@
 #include "config_store.hpp"
 #include "audit_events.hpp"
 #include "audit_store.hpp"
+#include "audit_system_event.hpp"
+#include "event_journal/network_transitions.hpp"
 #include "provisioning.hpp"
 #include "network_indicator_adapter.hpp"
 #include "auth_crypto.hpp"
@@ -30,6 +32,9 @@ namespace {
 constexpr char kLogTag[] = "board_check";
 constexpr int kTouchOutGpio = 3;
 constexpr uint64_t kOtaReconcileIntervalMs = 5000;
+constexpr uint64_t kNetworkObservationIntervalMs = 1000;
+constexpr uint64_t kNetworkSettleMs = 10000;
+constexpr uint64_t kNetworkEventIntervalMs = 60000;
 
 void network_notification(void* context, const fg::NetworkNotification& notification)
 {
@@ -172,13 +177,19 @@ extern "C" void app_main()
         return;
     }
     fg::ota_boot_guard_ready(fg::OtaBootHealth::kStorage);
-    static fg::EspAuditStorage audit_storage;
+    static fg::EspAuditStorage audit_storage("audit");
     static fg::AuditStore audit_store(audit_storage);
     static fg::TimeService time_service;
     static fg::AuditPublisher audit(audit_store, 16, &time_service);
     static fg::OtaJournal ota_journal(storage);
-    if (audit_store.initialize() != fg::AuditResult::Ok) {
+    const bool audit_ready = audit_store.initialize() == fg::AuditResult::Ok;
+    if (!audit_ready) {
         ESP_LOGE(kLogTag, "Audit storage unavailable; local fingerprint access remains enabled");
+        fg::ota_boot_guard_fail();
+    } else if (!audit.append(fg::system_audit_event(event_journal::CommonEvent::Startup,
+                                                   static_cast<uint16_t>(reset_reason),
+                                                   static_cast<uint64_t>(esp_timer_get_time() / 1000)))) {
+        ESP_LOGE(kLogTag, "Startup event could not be recorded");
         fg::ota_boot_guard_fail();
     } else fg::ota_boot_guard_ready(fg::OtaBootHealth::kAudit);
     static fg::ConfigStore config(storage);
@@ -204,9 +215,23 @@ extern "C" void app_main()
     }
 
     uint64_t next_ota_reconcile = 0;
+    uint64_t next_network_observation = 0;
+    event_journal::NetworkTransitions network_events(kNetworkSettleMs, kNetworkEventIntervalMs);
     while (true) {
         if (network_result == ESP_OK) provisioning.poll();
         const auto now = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+        if (audit_ready && network_result == ESP_OK && now >= next_network_observation) {
+            const auto state = provisioning.snapshot().status;
+            const bool intentional = state.trial || state.maintenance || state.maintenance_entering || state.ap_closing ||
+                                     state.intentional_reconnect;
+            const auto transition = network_events.observe(state.connected, intentional, now);
+            if (transition != event_journal::NetworkTransition::None) {
+                const auto code = transition == event_journal::NetworkTransition::Lost ? event_journal::CommonEvent::NetworkLost :
+                                                                                        event_journal::CommonEvent::NetworkRestored;
+                audit.publish(fg::system_audit_event(code, 0, now));
+            }
+            next_network_observation = now + kNetworkObservationIntervalMs;
+        }
         if (now >= next_ota_reconcile) {
             if (provisioning.begin_ota_reconciliation()) {
                 reconcile_ota_startup(ota_journal, audit);

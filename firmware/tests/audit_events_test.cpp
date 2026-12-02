@@ -1,4 +1,5 @@
 #include "audit_events.hpp"
+#include "audit_system_event.hpp"
 #include "event_journal/events.hpp"
 #include "time_service.hpp"
 
@@ -190,6 +191,24 @@ void test_ota_dedup_matches_legacy_and_distinguishes_event_codes()
     require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 2,
             "dedup keys include event identity and accept legacy records");
 }
+
+void test_startup_reason_and_network_events_survive_storage()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize system event store");
+    AuditPublisher publisher(store);
+    require(publisher.append(system_audit_event(event_journal::CommonEvent::Startup, 9, 123)), "record startup");
+    require(publisher.publish(system_audit_event(event_journal::CommonEvent::NetworkLost, 0, 456)), "queue network loss");
+    require(publisher.drain(1) == 1, "persist network loss");
+    AuditPage page;
+    require(store.read_after({}, 8, &page) == AuditResult::Ok && page.events.size() == 2, "system events read");
+    require(page.events[0].event_code == static_cast<uint16_t>(event_journal::CommonEvent::Startup) &&
+            page.events[0].reason_code == 9 && page.events[0].elapsed_ms == 123 && !page.events[0].timestamp_ms,
+            "startup retains raw reset reason and unknown UTC");
+    require(page.events[1].event_code == static_cast<uint16_t>(event_journal::CommonEvent::NetworkLost) &&
+            page.events[1].elapsed_ms == 456, "network transition retains occurrence time");
+}
 }
 
 int main()
@@ -202,5 +221,6 @@ int main()
     test_ota_audit_metadata_and_idempotent_retry();
     test_ota_append_and_small_page_on_full_journal();
     test_ota_dedup_matches_legacy_and_distinguishes_event_codes();
+    test_startup_reason_and_network_events_survive_storage();
     return EXIT_SUCCESS;
 }

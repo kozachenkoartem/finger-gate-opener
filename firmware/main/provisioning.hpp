@@ -15,6 +15,7 @@ public:
         : settings_(storage), owner_(settings_, observer, observer_context) {}
     esp_err_t start();
     void poll() { owner_.poll(); }
+    device_network::NetworkSnapshot snapshot() { return owner_.snapshot(); }
     std::string status_json();
     std::string maintenance_json();
     bool ap_active() { return owner_.snapshot().status.ap_active; }

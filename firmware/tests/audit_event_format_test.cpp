@@ -3,6 +3,7 @@
 #include "gate_event_catalog.hpp"
 
 #include <cstdlib>
+#include <algorithm>
 #include <iostream>
 #include <string>
 
@@ -107,6 +108,9 @@ void test_incomplete_ota_has_no_complete_image_digest()
     AuditStore store(storage);
     require(store.initialize() == AuditResult::Ok, "initialize audit storage");
     AuditRecord record;
+    record.type = AuditType::System;
+    record.result = AuditResultCode::Failed;
+    record.source = AuditSource::Admin;
     record.ota = OtaAuditDetails{9, 2048, {}, false};
     require(store.append(record) == AuditResult::Ok, "persist interrupted OTA event");
     AuditPage page;
@@ -114,6 +118,52 @@ void test_incomplete_ota_has_no_complete_image_digest()
             page.events[0].ota && !page.events[0].ota->digest_valid, "incomplete digest stays invalid after reboot storage read");
     require(audit_event_rest_json(page.events[0]).find("\"sha256\":null") != std::string::npos,
             "incomplete transfer cannot report a full-image SHA-256");
+}
+
+void test_unknown_fields_are_redacted_from_rest_and_sse()
+{
+    AuditRecord record = access_record();
+    record.event_code = 0xeeee;
+    const std::string secret = "<img src=x onerror=alert(1)>secret";
+    std::copy(secret.begin(), secret.end(), record.name.begin());
+    std::copy(secret.begin(), secret.end(), record.request_id.begin());
+    record.ota = OtaAuditDetails{9, 2048, {}};
+    for (const auto& json : {audit_event_rest_json(record), audit_event_sse_frame(record)}) {
+        require(json.find(secret) == std::string::npos, "unknown event private fields are redacted");
+        require(json.find("\"ota\":null") != std::string::npos, "unknown event OTA fields are redacted");
+        require(json.find("\"event_code\":61166") != std::string::npos, "unknown event code remains visible");
+    }
+}
+
+void test_known_name_is_escaped_and_invalid_utf8_is_redacted()
+{
+    AuditRecord record = access_record();
+    const std::string unsafe = "\"<img src=x onerror=alert(1)>";
+    std::copy(unsafe.begin(), unsafe.end(), record.name.begin());
+    require(audit_event_rest_json(record).find("\\\"<img") != std::string::npos, "known field is JSON-escaped");
+    record.name.fill(0);
+    record.name[0] = static_cast<char>(0xff);
+    require(audit_event_rest_json(record).find("\"name\":\"\"") != std::string::npos, "invalid UTF-8 is redacted");
+}
+
+void test_unknown_values_are_not_given_a_known_meaning()
+{
+    AuditRecord record;
+    record.event_code = 0xeeee;
+    record.type = static_cast<AuditType>(255);
+    record.result = static_cast<AuditResultCode>(255);
+    record.source = static_cast<AuditSource>(255);
+    const auto json = audit_event_rest_json(record);
+    require(json.find("\"type_name\":\"unknown\"") != std::string::npos, "unknown type stays unknown");
+    require(json.find("\"result_name\":\"unknown\"") != std::string::npos, "unknown result stays unknown");
+    require(json.find("\"source_name\":\"unknown\"") != std::string::npos, "unknown source stays unknown");
+    record.type = AuditType::Door;
+    record.result = AuditResultCode::Opened;
+    const auto unknown = audit_event_rest_json(record);
+    require(unknown.find("\"door_state\":\"unknown\"") != std::string::npos,
+            "unknown event is not asserted to be a door opening");
+    require(unknown.find("\"event\":\"unknown\"") != std::string::npos,
+            "unknown code is not assigned a known event name");
 }
 }
 
@@ -124,5 +174,8 @@ int main()
     test_door_fields_include_persisted_elapsed_time();
     test_gate_pulse_event_is_distinct();
     test_incomplete_ota_has_no_complete_image_digest();
+    test_unknown_fields_are_redacted_from_rest_and_sse();
+    test_known_name_is_escaped_and_invalid_utf8_is_redacted();
+    test_unknown_values_are_not_given_a_known_meaning();
     return EXIT_SUCCESS;
 }

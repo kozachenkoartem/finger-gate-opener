@@ -428,7 +428,7 @@ void test_interrupted_rotation_recovers_before_the_next_append()
     require(rebooted.append(event) == fg::AuditResult::Ok, "append completes after erase interruption");
 }
 
-void test_stale_unformatted_audit_partition_is_reinitialized()
+void test_unrecognized_audit_partition_is_preserved()
 {
     fg::MemoryAuditStorage storage;
     fg::AuditStore first(storage);
@@ -436,11 +436,14 @@ void test_stale_unformatted_audit_partition_is_reinitialized()
     fg::AuditRecord event{};
     require(first.append(event) == fg::AuditResult::Ok, "stale-format fixture commits");
     storage.corrupt_byte(0);
+    std::array<uint8_t, fg::AuditStore::kRecordSize> before{};
+    require(storage.read(fg::AuditStore::kDataOffset, before.data(), before.size()) == fg::AuditResult::Ok,
+            "read existing record before initialization");
     fg::AuditStore migrated(storage);
-    require(migrated.initialize() == fg::AuditResult::Ok, "unknown old audit format is reinitialized");
-    fg::AuditPage page;
-    require(migrated.read_after({}, 1, &page) == fg::AuditResult::Ok && page.events.empty(),
-            "stale records are not exposed after reinitialization");
+    require(migrated.initialize() == fg::AuditResult::Corrupt, "unknown audit format is rejected");
+    std::array<uint8_t, fg::AuditStore::kRecordSize> after{};
+    require(storage.read(fg::AuditStore::kDataOffset, after.data(), after.size()) == fg::AuditResult::Ok && before == after,
+            "existing record is preserved");
 }
 
 void test_interrupted_clear_completes_on_reboot_in_a_new_epoch()
@@ -490,7 +493,7 @@ int main()
     test_storage_commit_failure_does_not_publish_event();
     test_recovery_ignores_torn_and_corrupt_records_without_reusing_ids();
     test_interrupted_rotation_recovers_before_the_next_append();
-    test_stale_unformatted_audit_partition_is_reinitialized();
+    test_unrecognized_audit_partition_is_preserved();
     test_interrupted_clear_completes_on_reboot_in_a_new_epoch();
     std::cout << "Audit store: PASS\n";
 }

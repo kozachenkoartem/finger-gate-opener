@@ -1,6 +1,8 @@
 #include "http_server.hpp"
 #include "api_router.hpp"
 #include "audit_event_format.hpp"
+#include "audit_event_catalog.hpp"
+#include "event_journal/codec.hpp"
 #include "ota_boot_guard.hpp"
 #include "ota_boot_health.hpp"
 #include "ota_target_esp.hpp"
@@ -10,6 +12,7 @@
 #include "device_web/ota_upload.hpp"
 #include "device_web/mdns_esp.hpp"
 #include "device_web/default_page.hpp"
+#include "device_web/journal.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -48,6 +51,7 @@ const char* hub_command_state_name(HubCommandState state)
 constexpr char kLogTag[] = "admin_https";
 constexpr size_t kMaxHeader = 1024;
 constexpr uint32_t kServerStartupStack = 12288;
+constexpr size_t kAdminRouteLimit = 35;
 constexpr TickType_t kSseSenderWakePeriod = pdMS_TO_TICKS(1000);
 constexpr uint16_t kSsePort = 8443;
 constexpr uint16_t kAdminControlPort = 32768;
@@ -56,10 +60,52 @@ constexpr uint64_t kOtaTotalTimeoutMs = 300000;
 constexpr uint64_t kOtaIdleTimeoutMs = 10000;
 constexpr uint32_t kOtaRestartStack = 4096;
 constexpr size_t kOtaBufferSize = 4096;
-extern const unsigned char kPageStart[] asm("_binary_index_html_start");
-extern const unsigned char kPageEnd[] asm("_binary_index_html_end");
+extern const unsigned char kExtensionStart[] asm("_binary_finger_gate_extension_js_start");
+extern const unsigned char kExtensionEnd[] asm("_binary_finger_gate_extension_js_end");
 
 uint64_t now_ms() { return esp_timer_get_time() / 1000; }
+
+class AuditWebPort final : public device_web::JournalPort {
+public:
+    explicit AuditWebPort(AuditStore& store) : store_(store) {}
+    device_web::JournalResult read(device_web::JournalCursor after, size_t limit, device_web::JournalPage* page) override
+    {
+        if (!page || !store_.ready()) return device_web::JournalResult::Unavailable;
+        AuditPage source;
+        const auto result = store_.read_after({after.epoch, after.sequence}, limit, &source);
+        if (result == AuditResult::Invalid)
+            return store_.ready() ? device_web::JournalResult::InvalidCursor : device_web::JournalResult::Unavailable;
+        if (result != AuditResult::Ok) return device_web::JournalResult::Unavailable;
+        page->events.clear();
+        page->events.reserve(source.events.size());
+        for (const auto& event : source.events) {
+            device_web::JournalRecord record;
+            record.cursor = {event.id.epoch, event.id.sequence};
+            if (event.elapsed_ms != event_journal::kUnknownElapsedMs) record.elapsed_ms = event.elapsed_ms;
+            record.timestamp_ms = event.timestamp_ms;
+            record.event_code = audit_event_code(event);
+            record.reason_code = event.reason_code;
+            record.result = static_cast<uint8_t>(event.result);
+            record.source = static_cast<uint8_t>(event.source);
+            if (event.ota) {
+                record.ota_attempt_id = event.ota->attempt_id;
+                record.ota_image_size = event.ota->image_size;
+            }
+            if (record.event_code == static_cast<uint16_t>(GateEvent::Access) ||
+                record.event_code == static_cast<uint16_t>(GateEvent::Enrollment) ||
+                record.event_code == static_cast<uint16_t>(GateEvent::User) ||
+                (record.event_code == static_cast<uint16_t>(GateEvent::Gate) && event.source == AuditSource::Fingerprint))
+                record.slot = event.slot;
+            record.subject.assign(event.name.begin(), std::find(event.name.begin(), event.name.end(), '\0'));
+            page->events.push_back(std::move(record));
+        }
+        page->next = {source.next_after.epoch, source.next_after.sequence};
+        page->has_more = source.has_more;
+        return device_web::JournalResult::Ok;
+    }
+private:
+    AuditStore& store_;
+};
 
 class GateOtaPort final : public device_web::OtaPort {
 public:
@@ -92,11 +138,14 @@ bool request_from_ap_subnet(httpd_req_t* request)
     return (ntohl(peer.sin_addr.s_addr) & 0xffffff00U) == 0xc0a80400U;
 }
 
-std::string device_status_json(Provisioning& provisioning, const DoorSensor& door_sensor, const TimeService& time_service)
+std::string device_status_json(Provisioning& provisioning, const DoorSensor& door_sensor, const TimeService& time_service,
+                               const AuditPublisher& audit)
 {
     std::string status = provisioning.status_json();
     if (!status.empty() && status.back() == '}') status.pop_back();
-    return status + ",\"door\":" + door_sensor.status_json() + ",\"time\":" + time_service.status_json() + "}";
+    return status + ",\"door\":" + door_sensor.status_json() + ",\"time\":" + time_service.status_json() +
+           ",\"audit\":{\"dropped\":" + std::to_string(audit.dropped_count()) +
+           ",\"failed\":" + std::to_string(audit.failed_count()) + "}}";
 }
 
 std::string header(httpd_req_t* request, const char* name)
@@ -222,7 +271,7 @@ esp_err_t AdminServer::initialize()
     stopping_.store(false);
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.httpd.ctrl_port = kAdminControlPort;
-    config.httpd.max_uri_handlers = 33;
+    config.httpd.max_uri_handlers = kAdminRouteLimit;
     config.httpd.max_open_sockets = 2;
     config.httpd.send_wait_timeout = 1;
     config.httpd.recv_wait_timeout = 1;
@@ -235,7 +284,7 @@ esp_err_t AdminServer::initialize()
     config.prvtkey_len = identity_.private_key().size();
     ESP_RETURN_ON_ERROR(httpd_ssl_start(&server_, &config), kLogTag, "TLS server start failed");
     struct Route { const char* uri; httpd_method_t method; };
-    for (const Route route : {Route{"/", HTTP_GET}, {"/device/style.css", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
+    for (const Route route : {Route{"/", HTTP_GET}, {"/device/style.css", HTTP_GET}, {"/device/extension.js", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
                             {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
                             {"/api/wifi", HTTP_POST}, {"/api/acknowledge", HTTP_POST},
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
@@ -253,6 +302,7 @@ esp_err_t AdminServer::initialize()
     }
     for (const Route route : {Route{"/api/hub/token", HTTP_POST}, Route{"/api/hub/token", HTTP_DELETE},
                                Route{"/api/audit", HTTP_GET}, Route{"/api/audit/clear", HTTP_POST},
+                               Route{"/api/device/events", HTTP_GET},
                                Route{"/api/v1/status", HTTP_GET}, Route{"/api/v1/events", HTTP_GET},
                                Route{"/api/v1/gate/open", HTTP_POST}}) {
         const httpd_uri_t uri = {.uri = route.uri, .method = route.method, .handler = handler, .user_ctx = this};
@@ -420,14 +470,19 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
     const std::string path = uri.substr(0, query_start);
     const std::string query = query_start == std::string::npos ? "" : uri.substr(query_start + 1);
     if (path == "/") {
+        const auto page = device_web::default_page();
         httpd_resp_set_type(request, "text/html; charset=utf-8");
-        httpd_resp_set_hdr(request, "Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-        return httpd_resp_send(request, reinterpret_cast<const char*>(kPageStart), kPageEnd - kPageStart);
+        httpd_resp_set_hdr(request, "Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+        return httpd_resp_send(request, page.data(), page.size());
     }
     if (path == "/device/style.css" && request->method == HTTP_GET) {
         const auto stylesheet = device_web::default_stylesheet();
         httpd_resp_set_type(request, "text/css; charset=utf-8");
         return httpd_resp_send(request, stylesheet.data(), stylesheet.size());
+    }
+    if (path == "/device/extension.js" && request->method == HTTP_GET) {
+        httpd_resp_set_type(request, "application/javascript; charset=utf-8");
+        return httpd_resp_send(request, reinterpret_cast<const char*>(kExtensionStart), kExtensionEnd - kExtensionStart - 1);
     }
     const bool hub_api = path.rfind("/api/v1/", 0) == 0;
     if (hub_api) {
@@ -446,13 +501,8 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
     if (!hub_api && device_web::AuthHttp::handles(path)) return auth_http_.handle(request, path, now_ms());
     if (!hub_api && device_web::NetworkHttp::handles(path)) return network_http_.handle(request, path, now_ms());
     const bool mutation = request->method == HTTP_POST || request->method == HTTP_DELETE;
-    if (mutation && request->method == HTTP_POST) {
-        const std::string origin = header(request, "Origin");
-        if (header(request, "Sec-Fetch-Site") == "cross-site" ||
-            (!origin.empty() && origin != "https://" + header(request, "Host"))) {
-            return json_response(request, "403 Forbidden", "{\"error\":\"Cross-origin request denied\"}");
-        }
-    }
+    if (mutation && !auth_http_.same_origin(request))
+        return json_response(request, "403 Forbidden", "{\"error\":\"Cross-origin request denied\"}");
     Session session;
     if (!hub_api) {
         const AuthResult access = auth_http_.authorize(request, mutation, false, now_ms(), &session);
@@ -460,6 +510,15 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             publish(AuditType::Authentication, AuditResultCode::Rejected);
             return auth_response(request, access);
         }
+    }
+    if (path == "/api/device/events" && request->method == HTTP_GET) {
+        AuditWebPort journal(audit_.store());
+        const auto result = device_web::journal_response(uri, &journal,
+            {static_cast<uint16_t>(GateEvent::Access), static_cast<uint16_t>(GateEvent::Enrollment),
+             static_cast<uint16_t>(GateEvent::User), static_cast<uint16_t>(GateEvent::Gate)});
+        const char* status = result.status == 200 ? "200 OK" : result.status == 400 ? "400 Bad Request" :
+                             result.status == 409 ? "409 Conflict" : "503 Service Unavailable";
+        return json_response(request, status, result.body);
     }
     if (path == "/api/ota/upload") return handle_ota_upload(request);
     std::map<std::string, std::string> fields;
@@ -523,7 +582,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         return json_response(request, cleared ? "200 OK" : "503 Service Unavailable", "{\"ok\":true}");
     }
     if (path == "/api/v1/status")
-        return json_response(request, "200 OK", "{\"api_version\":1,\"schema_version\":1,\"device\":" + device_status_json(provisioning_, door_sensor_, time_service_) + "}");
+        return json_response(request, "200 OK", "{\"api_version\":1,\"schema_version\":1,\"device\":" + device_status_json(provisioning_, door_sensor_, time_service_, audit_) + "}");
     if (path == "/api/v1/events") {
         EventQuery event_query;
         if (!parse_event_query(query, &event_query))
@@ -619,7 +678,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             ",\"baseline_ready\":" + (baseline ? "true" : "false") +
             ",\"pending_verification\":" + (ota_boot_guard_pending() ? "true}" : "false}"));
     }
-    if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_));
+    if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_, audit_));
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
     if (path == "/api/gate-pulse" && request->method == HTTP_GET)
         return json_response(request, "200 OK", fingerprints_.gate_pulse_json());
