@@ -10,6 +10,8 @@
 #include "hub_auth.hpp"
 #include "door_sensor.hpp"
 #include "time_service.hpp"
+#include "mqtt_settings.hpp"
+#include "ota_restart_coordinator.hpp"
 #include "device_web/auth_http.hpp"
 #include "device_web/network_http.hpp"
 #include "freertos/FreeRTOS.h"
@@ -24,8 +26,9 @@ struct SseWakeTarget;
 
 class AdminServer : private device_web::NetworkPort {
 public:
-    AdminServer(KeyValueStore& storage, Provisioning& provisioning, FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit,
-                  HubAuth& hub_auth, HubCommandLedger& hub_ledger, TimeService& time_service);
+    AdminServer(KeyValueStore& storage, ConfigStore& config, MqttSettings active_mqtt, Provisioning& provisioning,
+                FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
+                HubCommandLedger& hub_ledger, TimeService& time_service);
     void start();
 
 private:
@@ -47,6 +50,7 @@ private:
     void stop_servers();
     void publish(AuditType type, AuditResultCode result, AuditSource source = AuditSource::Admin);
     KeyValueStore& storage_;
+    ConfigStore& config_;
     Provisioning& provisioning_;
     FingerprintTask& fingerprints_;
     DoorSensor& door_sensor_;
@@ -54,6 +58,8 @@ private:
     HubAuth& hub_auth_;
     HubCommandLedger& hub_ledger_;
     TimeService& time_service_;
+    MqttSettingsRestartPort mqtt_restart_;
+    MqttSettingsController mqtt_settings_;
     AuthService auth_;
     device_web::AuthHttp auth_http_;
     device_web::NetworkHttp network_http_;

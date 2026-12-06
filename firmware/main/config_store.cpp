@@ -1,4 +1,5 @@
 #include "config_store.hpp"
+#include "mqtt_settings.hpp"
 
 namespace fg {
 namespace {
@@ -7,9 +8,11 @@ constexpr char kRollbackKey[] = "wifi_rollback";
 constexpr char kApPasswordKey[] = "ap_password";
 constexpr char kDoorSensorKey[] = "door_sensor";
 constexpr char kGatePulseKey[] = "gate_pulse_ms";
+constexpr char kMqttKey[] = "mqtt_settings";
 constexpr char kDefaultApPassword[] = "fingergate";
 constexpr uint8_t kVersion = 1;
 constexpr uint8_t kGatePulseVersion = 1;
+constexpr uint8_t kMqttVersion = 1;
 
 StoreResult convert(device_network::SettingsResult result)
 {
@@ -28,6 +31,24 @@ bool confirmed_put(KeyValueStore& storage, const char* key, const std::vector<ui
     if (result == StoreResult::Ok) return true;
     std::vector<uint8_t> observed;
     return storage.get(key, &observed) == StoreResult::Ok && observed == bytes;
+}
+
+bool append_string(std::vector<uint8_t>* bytes, const std::string& value)
+{
+    if (value.size() > UINT8_MAX) return false;
+    bytes->push_back(static_cast<uint8_t>(value.size()));
+    bytes->insert(bytes->end(), value.begin(), value.end());
+    return true;
+}
+
+bool read_string(const std::vector<uint8_t>& bytes, size_t* offset, std::string* value)
+{
+    if (*offset >= bytes.size()) return false;
+    const size_t size = bytes[(*offset)++];
+    if (size > bytes.size() - *offset) return false;
+    value->assign(reinterpret_cast<const char*>(bytes.data() + *offset), size);
+    *offset += size;
+    return true;
 }
 
 }
@@ -84,6 +105,34 @@ StoreResult ConfigStore::load_gate_pulse_ms(uint32_t* milliseconds) const
     const uint32_t loaded = static_cast<uint32_t>(bytes[1]) | (static_cast<uint32_t>(bytes[2]) << 8);
     if (!valid_gate_pulse_ms(loaded)) return StoreResult::Corrupt;
     *milliseconds = loaded;
+    return StoreResult::Ok;
+}
+
+StoreResult ConfigStore::save_mqtt(const MqttSettings& settings)
+{
+    if (!valid_mqtt_settings(settings)) return StoreResult::Corrupt;
+    std::vector<uint8_t> bytes{kMqttVersion, static_cast<uint8_t>(settings.enabled), static_cast<uint8_t>(settings.port),
+                               static_cast<uint8_t>(settings.port >> 8)};
+    if (!append_string(&bytes, settings.host) || !append_string(&bytes, settings.username) ||
+        !append_string(&bytes, settings.password) || !append_string(&bytes, settings.topic_prefix)) return StoreResult::Corrupt;
+    return confirmed_put(storage_, kMqttKey, bytes) ? StoreResult::Ok : StoreResult::Failed;
+}
+
+StoreResult ConfigStore::load_mqtt(MqttSettings* settings) const
+{
+    if (!settings) return StoreResult::Corrupt;
+    *settings = {};
+    std::vector<uint8_t> bytes;
+    const StoreResult result = storage_.get(kMqttKey, &bytes);
+    if (result == StoreResult::NotFound) return result;
+    if (result != StoreResult::Ok) return result;
+    if (bytes.size() < 4 || bytes[0] != kMqttVersion || bytes[1] > 1) return StoreResult::Corrupt;
+    size_t offset = 4;
+    settings->enabled = bytes[1] != 0;
+    settings->port = static_cast<uint16_t>(bytes[2]) | (static_cast<uint16_t>(bytes[3]) << 8);
+    if (!read_string(bytes, &offset, &settings->host) || !read_string(bytes, &offset, &settings->username) ||
+        !read_string(bytes, &offset, &settings->password) || !read_string(bytes, &offset, &settings->topic_prefix) ||
+        offset != bytes.size() || !valid_mqtt_settings(*settings)) return StoreResult::Corrupt;
     return StoreResult::Ok;
 }
 }

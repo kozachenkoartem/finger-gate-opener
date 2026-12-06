@@ -217,7 +217,7 @@ int main() {
     fg::FingerprintTask fingerprint(storage, audit, hub, ledger);
     fg::DoorSensor door(audit, config);
     fg::TimeService time;
-    fg::AdminServer server(storage, provisioning, fingerprint, door, audit, hub, ledger, time);
+    fg::AdminServer server(storage, config, {}, provisioning, fingerprint, door, audit, hub, ledger, time);
     fg::ota_restart_bind_gate(&fingerprint);
     server.start();
     require(task_entry != nullptr, "HTTP startup task created");
@@ -285,6 +285,16 @@ int main() {
     require(send(server, login) == ESP_OK && login.status == "200 OK", "login after expiry");
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
+
+    notifications.clear();
+    auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
+                                 "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",
+                                 cookie, csrf);
+    mqtt_settings.fail_send = true;
+    require(send(server, mqtt_settings) == ESP_FAIL && mqtt_settings.status == "202 Accepted" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
+                                                        static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
+            "committed MQTT settings notify the safe restart even when response send fails");
 
     auto upload = request(HTTP_POST, "/api/ota/upload", "xx", cookie, "bad");
     upload.headers["Content-Type"] = "application/octet-stream";

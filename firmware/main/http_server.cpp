@@ -188,11 +188,12 @@ esp_err_t auth_response(httpd_req_t* request, AuthResult result)
 
 }
 
-AdminServer::AdminServer(KeyValueStore& storage, Provisioning& provisioning, FingerprintTask& fingerprints,
-                         DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
+AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, MqttSettings active_mqtt, Provisioning& provisioning,
+                         FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
                          HubCommandLedger& hub_ledger, TimeService& time_service)
-    : storage_(storage), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
+    : storage_(storage), config_(config), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
       hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), auth_(storage),
+      mqtt_settings_(config_, mqtt_restart_, std::move(active_mqtt)),
       auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
       network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"}) {}
 
@@ -291,7 +292,7 @@ esp_err_t AdminServer::initialize()
                             {"/api/enrollment/cancel", HTTP_POST}, {"/api/users/rename", HTTP_POST},
                              {"/api/users/role", HTTP_POST}, {"/api/users/delete", HTTP_POST},
                                 {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST},
-                               {"/api/door-sensor", HTTP_POST}, {"/api/gate-pulse", HTTP_GET},
+                                {"/api/door-sensor", HTTP_POST}, {"/api/gate-pulse", HTTP_GET}, {"/api/mqtt", HTTP_GET}, {"/api/mqtt", HTTP_POST},
                                {"/api/gate-pulse", HTTP_POST}, {"/api/maintenance", HTTP_GET},
                                {"/api/maintenance", HTTP_POST}, {"/api/maintenance", HTTP_DELETE},
                                {"/api/ota/upload", HTTP_POST}, {"/api/ota", HTTP_GET},
@@ -544,6 +545,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/users/delete") allowed = {"slot"};
         if (path == "/api/door-sensor") allowed = {"enabled", "contact"};
         if (path == "/api/gate-pulse") allowed = {"milliseconds"};
+        if (path == "/api/mqtt") allowed = {"enabled", "host", "port", "username", "password", "topic_prefix"};
         if (!parse_admin_json(header(request, "Content-Type"), body, allowed, &fields)) {
             return json_response(request, "400 Bad Request", "{\"error\":\"Expected a JSON object with known string fields\"}");
         }
@@ -679,6 +681,32 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             ",\"pending_verification\":" + (ota_boot_guard_pending() ? "true}" : "false}"));
     }
     if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_, audit_));
+    if (path == "/api/mqtt" && request->method == HTTP_GET) {
+        const auto view = redact_mqtt_settings(mqtt_settings_.active_settings());
+        return json_response(request, "200 OK", std::string("{\"enabled\":") + (view.enabled ? "true" : "false") +
+                             ",\"host\":" + json_quote(view.host) + ",\"port\":" + std::to_string(view.port) +
+                             ",\"username\":" + json_quote(view.username) + ",\"password_configured\":" +
+                             (view.password_configured ? "true" : "false") + ",\"topic_prefix\":" + json_quote(view.topic_prefix) + "}");
+    }
+    if (path == "/api/mqtt") {
+        uint32_t port = 0;
+        if ((fields["enabled"] != "true" && fields["enabled"] != "false") || !parse_unsigned(fields["port"], UINT16_MAX, &port) || !port)
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
+        MqttSettingsUpdate update{fields["enabled"] == "true", fields["host"], static_cast<uint16_t>(port), fields["username"],
+                                  {}, fields["topic_prefix"]};
+        const auto password = fields.find("password");
+        if (password != fields.end()) update.password = password->second;
+        const auto result = mqtt_settings_.update(update);
+        if (result == MqttSettingsUpdateResult::Invalid)
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
+        if (result == MqttSettingsUpdateResult::Busy)
+            return json_response(request, "409 Conflict", "{\"error\":\"MQTT settings reboot is pending\"}");
+        if (result == MqttSettingsUpdateResult::RestartUnavailable || result == MqttSettingsUpdateResult::PersistenceFailed)
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"MQTT settings unavailable\"}");
+        const esp_err_t response = json_response(request, "202 Accepted", "{\"reboot_required\":true}");
+        mqtt_settings_.response_finished();
+        return response;
+    }
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
     if (path == "/api/gate-pulse" && request->method == HTTP_GET)
         return json_response(request, "200 OK", fingerprints_.gate_pulse_json());

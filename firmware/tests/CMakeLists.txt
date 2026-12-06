@@ -89,6 +89,7 @@ add_test(NAME provisioning_state_test COMMAND provisioning_state_test)
 add_executable(config_store_test
     config_store_test.cpp
     ../main/config_store.cpp
+    ../main/mqtt_settings.cpp
     ../main/door_sensor.cpp
     ../main/time_service.cpp
     ../main/audit_events.cpp
@@ -101,6 +102,11 @@ target_compile_features(config_store_test PRIVATE cxx_std_17)
 target_include_directories(config_store_test PRIVATE ../main)
 
 add_test(NAME config_store_test COMMAND config_store_test)
+
+add_executable(mqtt_settings_test mqtt_settings_test.cpp ../main/mqtt_settings.cpp ../main/config_store.cpp)
+target_compile_features(mqtt_settings_test PRIVATE cxx_std_17)
+target_include_directories(mqtt_settings_test PRIVATE ../main)
+add_test(NAME mqtt_settings_test COMMAND mqtt_settings_test)
 
 add_executable(indicator_test
     indicator_test.cpp
@@ -121,7 +127,7 @@ target_compile_features(gate_actuator_test PRIVATE cxx_std_17)
 target_include_directories(gate_actuator_test PRIVATE gate_actuator_fakes ../main)
 add_test(NAME gate_actuator_test COMMAND gate_actuator_test)
 
-add_executable(door_sensor_test door_sensor_test.cpp ../main/door_sensor.cpp ../main/config_store.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
+add_executable(door_sensor_test door_sensor_test.cpp ../main/door_sensor.cpp ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
 target_compile_features(door_sensor_test PRIVATE cxx_std_17)
 target_include_directories(door_sensor_test PRIVATE ../main)
 add_test(NAME door_sensor_test COMMAND door_sensor_test)
@@ -136,7 +142,7 @@ target_link_libraries(api_router_test PRIVATE host_cjson)
 add_test(NAME api_router_test COMMAND api_router_test)
 
 add_executable(network_provisioning_integration_test network_provisioning_integration_test.cpp
-    ../main/provisioning.cpp ../main/config_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp
+    ../main/provisioning.cpp ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp
     ../main/api_router.cpp
     "${DEVICE_NETWORK_DIR}/src/owner.cpp" "${DEVICE_NETWORK_DIR}/tests/fake_esp/fake_network.cpp")
 target_compile_features(network_provisioning_integration_test PRIVATE cxx_std_17)
@@ -152,8 +158,8 @@ target_link_libraries(http_host_support PRIVATE event_journal_core device_time_c
 
 add_executable(http_server_integration_test http_server_integration_test.cpp ../main/http_server.cpp
     ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
-    ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/ota_journal.cpp
-    ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/ota_restart_safety.cpp
+    ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/ota_journal.cpp
+    ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/mqtt_settings_restart.cpp ../main/ota_restart_safety.cpp
     ../main/sse_session_state.cpp "${DEVICE_OTA_DIR}/src/target_esp.cpp"
     $<TARGET_OBJECTS:http_host_support>)
 target_compile_features(http_server_integration_test PRIVATE cxx_std_17)
@@ -194,7 +200,7 @@ target_include_directories(fingerprint_controller_test PRIVATE ../main)
 add_test(NAME fingerprint_controller_test COMMAND fingerprint_controller_test)
 
 add_executable(wifi_state_test wifi_state_test.cpp
-    ../main/config_store.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
+    ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
 target_sources(wifi_state_test PRIVATE ../main/door_sensor.cpp)
 target_compile_features(wifi_state_test PRIVATE cxx_std_17)
 target_include_directories(wifi_state_test PRIVATE ../main)

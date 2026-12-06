@@ -1,0 +1,13 @@
+choice FG_EVENT_TRANSPORT
+    prompt "Finger Gate event transport"
+    default FG_EVENT_TRANSPORT_MQTT
+
+config FG_EVENT_TRANSPORT_MQTT
+    bool "MQTT"
+
+config FG_EVENT_TRANSPORT_SSE
+    bool "Server-sent events"
+
+config FG_EVENT_TRANSPORT_NONE
+    bool "None"
+endchoice

@@ -10,6 +10,10 @@
 #include "gate_actuator.hpp"
 #include "door_sensor.hpp"
 #include "config_store.hpp"
+#include "mqtt_settings.hpp"
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+#include "mqtt_transport.hpp"
+#endif
 #include "audit_events.hpp"
 #include "audit_store.hpp"
 #include "audit_system_event.hpp"
@@ -193,6 +197,10 @@ extern "C" void app_main()
         fg::ota_boot_guard_fail();
     } else fg::ota_boot_guard_ready(fg::OtaBootHealth::kAudit);
     static fg::ConfigStore config(storage);
+    fg::MqttSettings active_mqtt;
+    const fg::StoreResult mqtt_result = config.load_mqtt(&active_mqtt);
+    if (mqtt_result != fg::StoreResult::Ok && mqtt_result != fg::StoreResult::NotFound)
+        ESP_LOGW(kLogTag, "MQTT settings unavailable; MQTT is disabled until a valid reboot");
     static fg::DoorSensor door_sensor(audit, config);
     door_sensor.start();
     static fg::HubCommandLedger hub_ledger(storage);
@@ -204,10 +212,18 @@ extern "C" void app_main()
     if (!fingerprint_task.start() || !safe_outputs) fg::ota_boot_guard_fail();
     static fg::Provisioning provisioning(storage, network_notification, &fingerprint_task);
     const esp_err_t network_result = provisioning.start();
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    static device_mqtt::EspMqttPort mqtt_port;
+    static device_mqtt::Client mqtt_client(mqtt_port);
+    static device_mqtt::EspMqttWorker mqtt_worker;
+    static fg::MqttTransport mqtt_transport(mqtt_client, active_mqtt);
+    if (!mqtt_worker.start(mqtt_client) || !mqtt_transport.start())
+        ESP_LOGW(kLogTag, "MQTT client unavailable; it will remain disabled until the next boot");
+#endif
     if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {
         fg::ota_boot_guard_ready(fg::OtaBootHealth::kNetwork);
-        static fg::AdminServer admin(storage, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
+        static fg::AdminServer admin(storage, config, active_mqtt, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
         admin.start();
     } else {
         fg::ota_boot_guard_fail();

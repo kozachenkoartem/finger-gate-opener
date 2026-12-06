@@ -1,3 +1,10 @@
+set(FG_TRANSPORT_SRCS "mqtt_settings.cpp")
+set(FG_TRANSPORT_REQUIRES)
+if(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    list(APPEND FG_TRANSPORT_SRCS "mqtt_transport.cpp")
+    list(APPEND FG_TRANSPORT_REQUIRES mqtt device_mqtt)
+endif()
+
 idf_component_register(SRCS "main.cpp"
                              "finger_gate_model.cpp"
                               "audit_events.cpp"
@@ -16,7 +23,9 @@ idf_component_register(SRCS "main.cpp"
                               "http_server.cpp"
                               "sse_session_state.cpp"
                               "tls_identity.cpp"
-                             "config_store.cpp"
+                              "config_store.cpp"
+                              "mqtt_settings_restart.cpp"
+                              ${FG_TRANSPORT_SRCS}
                              "fingerprint_task.cpp"
                                "fingerprint_controller.cpp"
                                "gate_actuator.cpp"
@@ -30,7 +39,7 @@ idf_component_register(SRCS "main.cpp"
                        INCLUDE_DIRS "."
                        REQUIRES esp_driver_gpio esp_driver_uart esp_driver_gptimer esp_timer esp_hw_support
                                  nvs_flash esp_event esp_netif esp_wifi esp_http_server esp_partition
-                                   esp_https_server mdns mbedtls json app_update event_journal device_time device_network device_auth device_ota device_storage device_tls device_web
+                                    esp_https_server mdns mbedtls json app_update event_journal device_time device_network device_auth device_ota device_storage device_tls device_web ${FG_TRANSPORT_REQUIRES}
                         EMBED_TXTFILES "../web/finger_gate_extension.js")
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++17)
