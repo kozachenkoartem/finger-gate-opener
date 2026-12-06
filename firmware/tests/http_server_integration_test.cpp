@@ -1,8 +1,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "http_server.hpp"
 #include "config_store.hpp"
@@ -30,10 +34,17 @@ std::vector<std::string> trace;
 esp_partition_t running{0x10, 0, 4096, "ota_0"}, next{0x11, 4096, 4096, "ota_1"};
 std::vector<unsigned> notifications;
 std::vector<TickType_t> waits;
+std::vector<std::string> stream_chunks;
+unsigned terminal_chunks = 0;
+std::function<void()> stream_wait_action;
+std::mutex stream_wait_mutex;
+std::condition_variable stream_wait_entered, stream_wait_release;
+bool stream_wait_blocked = false, stream_wait_can_return = false;
 void (*task_entry)(void*) = nullptr;
 void* task_context = nullptr;
 std::map<std::pair<std::string, httpd_method_t>, esp_err_t (*)(httpd_req_t*)> registered_handlers;
 std::map<std::pair<std::string, httpd_method_t>, httpd_handle_t> registered_servers;
+std::map<std::pair<std::string, httpd_method_t>, void*> registered_contexts;
 unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0;
 }
 
@@ -55,7 +66,11 @@ esp_err_t httpd_resp_send(httpd_req_t* req, const char* s, long n) {
     if (req->block_send) task_entry(task_context);
     return req->fail_send ? ESP_FAIL : ESP_OK;
 }
-esp_err_t httpd_resp_send_chunk(httpd_req_t*, const char*, long) { return ESP_OK; }
+esp_err_t httpd_resp_send_chunk(httpd_req_t*, const char* data, long size) {
+    if (data) stream_chunks.emplace_back(data, size);
+    else ++terminal_chunks;
+    return ESP_OK;
+}
 esp_err_t httpd_resp_sendstr_chunk(httpd_req_t*, const char*) { return ESP_OK; }
 esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t* config) {
     ++started_servers;
@@ -68,6 +83,7 @@ esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t* u
     if (server == reinterpret_cast<void*>(1) && ++admin_route_count > admin_route_limit) return ESP_FAIL;
     registered_handlers[{uri->uri, uri->method}] = uri->handler;
     registered_servers[{uri->uri, uri->method}] = server;
+    registered_contexts[{uri->uri, uri->method}] = uri->user_ctx;
     return ESP_OK;
 }
 esp_err_t mdns_init() { return ESP_OK; }
@@ -94,7 +110,19 @@ void vTaskDelete(TaskHandle_t) { ++cancelled_tasks; }
 void esp_restart() { require(shutdown_attempts >= 3 && inhibited && hold, "restart requires safe gate and retained hold"); ++restart_count; }
 TaskHandle_t xTaskGetCurrentTaskHandle() { return nullptr; }
 void xTaskNotifyGive(TaskHandle_t) {}
-uint32_t ulTaskNotifyTake(int, TickType_t) { return 0; }
+uint32_t ulTaskNotifyTake(int, TickType_t) {
+    std::function<void()> action;
+    {
+        std::unique_lock<std::mutex> lock(stream_wait_mutex);
+        if (stream_wait_blocked) {
+            stream_wait_entered.notify_all();
+            stream_wait_release.wait(lock, [] { return stream_wait_can_return; });
+        }
+        action = std::move(stream_wait_action);
+    }
+    if (action) action();
+    return 0;
+}
 const esp_app_desc_t* esp_app_get_description() { return nullptr; }
 const esp_partition_t* esp_ota_get_running_partition() { return &running; }
 const esp_partition_t* esp_ota_get_boot_partition() { return &running; }
@@ -202,8 +230,26 @@ esp_err_t send(fg::AdminServer& server, httpd_req_t& req)
     const std::string uri = req.uri;
     const auto handler = registered_handlers.find({uri.substr(0, uri.find('?')), req.method});
     require(handler != registered_handlers.end(), "HTTP route registered");
-    req.user_ctx = &server;
+    req.user_ctx = registered_contexts.at({uri.substr(0, uri.find('?')), req.method});
     return handler->second(&req);
+}
+
+void reset_stream_response()
+{
+    stream_chunks.clear();
+    terminal_chunks = 0;
+    std::lock_guard<std::mutex> lock(stream_wait_mutex);
+    stream_wait_action = {};
+    stream_wait_blocked = false;
+    stream_wait_can_return = false;
+}
+
+httpd_req_t stream_request(const std::string& token, const std::string& cursor = {})
+{
+    auto request = ::request(HTTP_GET, "/api/v1/events/stream");
+    request.headers["Authorization"] = "Bearer " + token;
+    request.headers["Last-Event-ID"] = cursor;
+    return request;
 }
 }
 
@@ -251,6 +297,58 @@ int main() {
     require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 0 &&
                 registered_handlers.count({"/api/mqtt", HTTP_POST}) == 0,
             "NONE build does not register MQTT settings routes");
+#endif
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    auto unauthenticated_stream = stream_request(std::string(64, '0'));
+    require(send(server, unauthenticated_stream) == ESP_OK && unauthenticated_stream.status == "401 Unauthorized",
+            "SSE adapter rejects requests without a bearer token");
+
+    std::string token;
+    require(hub.create_or_rotate(&token) == fg::HubAuthResult::Ok, "create SSE bearer token");
+    fg::AuditRecord replay_first;
+    replay_first.type = fg::AuditType::Access;
+    replay_first.result = fg::AuditResultCode::Granted;
+    replay_first.source = fg::AuditSource::Fingerprint;
+    replay_first.slot = 41;
+    fg::AuditRecord replay_second = replay_first;
+    replay_second.slot = 42;
+    require(audit.append(replay_first) && audit.append(replay_second), "persist SSE replay records");
+    reset_stream_response();
+    {
+        std::lock_guard<std::mutex> lock(stream_wait_mutex);
+        stream_wait_action = [&] { require(hub.create_or_rotate(&token) == fg::HubAuthResult::Ok, "rotate SSE token"); };
+    }
+    auto replay = stream_request(token, "1:1");
+    require(send(server, replay) == ESP_OK && replay.response_type == "text/event-stream" && terminal_chunks == 1 &&
+                stream_chunks.size() == 1 && stream_chunks.front().find("\"slot\":42") != std::string::npos,
+            "SSE adapter replays after Last-Event-ID then terminates on token rotation");
+
+    auto stale_cursor = stream_request(token, "1:1");
+    require(audit.clear(), "clear audit before stale SSE cursor");
+    require(send(server, stale_cursor) == ESP_OK && stale_cursor.status == "409 Conflict",
+            "SSE adapter rejects a reset-required Last-Event-ID");
+
+    reset_stream_response();
+    auto active = stream_request(token);
+    {
+        std::lock_guard<std::mutex> lock(stream_wait_mutex);
+        stream_wait_blocked = true;
+    }
+    std::thread active_handler([&] { require(send(server, active) == ESP_OK, "active SSE handler completes"); });
+    {
+        std::unique_lock<std::mutex> lock(stream_wait_mutex);
+        stream_wait_entered.wait(lock);
+    }
+    auto overlap = stream_request(token);
+    require(send(server, overlap) == ESP_OK && overlap.status == "409 Conflict", "SSE adapter rejects a second active client");
+    {
+        std::lock_guard<std::mutex> lock(stream_wait_mutex);
+        stream_wait_action = [&] { require(hub.revoke() == fg::HubAuthResult::Ok, "revoke SSE token"); };
+        stream_wait_can_return = true;
+    }
+    stream_wait_release.notify_all();
+    active_handler.join();
+    require(terminal_chunks == 1, "SSE adapter sends a terminal chunk after token revocation");
 #endif
     auto shell = request(HTTP_GET, "/");
     require(send(server, shell) == ESP_OK && shell.response == "<html>common shell</html>", "shared shell is served");
