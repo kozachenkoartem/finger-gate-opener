@@ -52,11 +52,15 @@ class FaultStore final : public TestStore {
 public:
     fg::StoreResult put(const std::string& key, const std::vector<uint8_t>& value) override
     {
-        if (fail_put) return fg::StoreResult::Failed;
+        if (fail_put) {
+            if (write_before_failure) TestStore::put(key, value);
+            return fg::StoreResult::Failed;
+        }
         return TestStore::put(key, value);
     }
 
     bool fail_put = false;
+    bool write_before_failure = false;
 };
 
 fg::MqttSettingsUpdate update(const std::string& host = "broker.example", uint16_t port = 1884,
@@ -172,6 +176,57 @@ void test_restart_admission_and_persistence_failure_leave_active_snapshot_unchan
     require(controller.active_settings().host == "old-broker", "committed settings still cannot mutate active client configuration");
 }
 
+void test_ambiguous_mqtt_write_cancels_restart_and_releases_admission()
+{
+    FaultStore storage;
+    fg::ConfigStore config(storage);
+    RestartCoordinator restart;
+    fg::MqttSettingsController controller(config, restart);
+    storage.fail_put = true;
+    storage.write_before_failure = true;
+
+    require(controller.update(update()) == fg::MqttSettingsUpdateResult::PersistenceFailed,
+            "a failed MQTT write must not be accepted from matching readback");
+    require(restart.reservations == 1 && restart.cancellations == 1 && restart.finalizations == 0,
+            "ambiguous write cancels instead of scheduling a reboot");
+    storage.fail_put = false;
+    require(controller.update(update()) == fg::MqttSettingsUpdateResult::RestartRequired,
+            "failed write releases admission for a retry");
+}
+
+void test_corrupt_mqtt_record_never_enables_boot_snapshot()
+{
+    TestStore valid_storage;
+    fg::ConfigStore valid_config(valid_storage);
+    fg::MqttSettings valid;
+    valid.enabled = true;
+    valid.host = "broker.example";
+    valid.password = "secret";
+    require(valid_config.save_mqtt(valid) == fg::StoreResult::Ok, "valid fixture persists");
+    const auto complete = valid_storage.values.at("mqtt_settings");
+
+    std::vector<std::vector<uint8_t>> corrupt{complete};
+    corrupt[0].pop_back();
+    auto invalid_version = complete;
+    invalid_version[0] = 2;
+    corrupt.push_back(invalid_version);
+    auto invalid_enabled = complete;
+    invalid_enabled[1] = 2;
+    corrupt.push_back(invalid_enabled);
+    auto trailing = complete;
+    trailing.push_back(0);
+    corrupt.push_back(trailing);
+
+    for (const auto& bytes : corrupt) {
+        TestStore storage;
+        storage.values["mqtt_settings"] = bytes;
+        fg::ConfigStore config(storage);
+        fg::MqttSettings loaded;
+        require(config.load_mqtt(&loaded) == fg::StoreResult::Corrupt && !loaded.enabled && loaded.host.empty(),
+                "corrupt MQTT record leaves the boot snapshot disabled");
+    }
+}
+
 }
 
 int main()
@@ -182,5 +237,7 @@ int main()
     test_password_omission_preserves_and_empty_clears();
     test_invalid_broker_values_do_not_persist();
     test_restart_admission_and_persistence_failure_leave_active_snapshot_unchanged();
+    test_ambiguous_mqtt_write_cancels_restart_and_releases_admission();
+    test_corrupt_mqtt_record_never_enables_boot_snapshot();
     return EXIT_SUCCESS;
 }

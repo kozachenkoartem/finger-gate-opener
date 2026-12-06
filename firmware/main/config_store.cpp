@@ -115,24 +115,28 @@ StoreResult ConfigStore::save_mqtt(const MqttSettings& settings)
                                static_cast<uint8_t>(settings.port >> 8)};
     if (!append_string(&bytes, settings.host) || !append_string(&bytes, settings.username) ||
         !append_string(&bytes, settings.password) || !append_string(&bytes, settings.topic_prefix)) return StoreResult::Corrupt;
-    return confirmed_put(storage_, kMqttKey, bytes) ? StoreResult::Ok : StoreResult::Failed;
+    return storage_.put(kMqttKey, bytes) == StoreResult::Ok ? StoreResult::Ok : StoreResult::Failed;
 }
 
 StoreResult ConfigStore::load_mqtt(MqttSettings* settings) const
 {
     if (!settings) return StoreResult::Corrupt;
-    *settings = {};
     std::vector<uint8_t> bytes;
     const StoreResult result = storage_.get(kMqttKey, &bytes);
-    if (result == StoreResult::NotFound) return result;
+    if (result == StoreResult::NotFound) {
+        *settings = {};
+        return result;
+    }
     if (result != StoreResult::Ok) return result;
     if (bytes.size() < 4 || bytes[0] != kMqttVersion || bytes[1] > 1) return StoreResult::Corrupt;
     size_t offset = 4;
-    settings->enabled = bytes[1] != 0;
-    settings->port = static_cast<uint16_t>(bytes[2]) | (static_cast<uint16_t>(bytes[3]) << 8);
-    if (!read_string(bytes, &offset, &settings->host) || !read_string(bytes, &offset, &settings->username) ||
-        !read_string(bytes, &offset, &settings->password) || !read_string(bytes, &offset, &settings->topic_prefix) ||
-        offset != bytes.size() || !valid_mqtt_settings(*settings)) return StoreResult::Corrupt;
+    MqttSettings candidate;
+    candidate.enabled = bytes[1] != 0;
+    candidate.port = static_cast<uint16_t>(bytes[2]) | (static_cast<uint16_t>(bytes[3]) << 8);
+    if (!read_string(bytes, &offset, &candidate.host) || !read_string(bytes, &offset, &candidate.username) ||
+        !read_string(bytes, &offset, &candidate.password) || !read_string(bytes, &offset, &candidate.topic_prefix) ||
+        offset != bytes.size() || !valid_mqtt_settings(candidate)) return StoreResult::Corrupt;
+    *settings = std::move(candidate);
     return StoreResult::Ok;
 }
 }
