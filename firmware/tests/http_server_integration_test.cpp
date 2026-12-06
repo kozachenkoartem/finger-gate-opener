@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -39,7 +40,7 @@ unsigned terminal_chunks = 0;
 std::function<void()> stream_wait_action;
 std::mutex stream_wait_mutex;
 std::condition_variable stream_wait_entered, stream_wait_release;
-bool stream_wait_blocked = false, stream_wait_can_return = false;
+bool stream_wait_blocked = false, stream_wait_entered_flag = false, stream_wait_can_return = false;
 void (*task_entry)(void*) = nullptr;
 void* task_context = nullptr;
 std::map<std::pair<std::string, httpd_method_t>, esp_err_t (*)(httpd_req_t*)> registered_handlers;
@@ -115,6 +116,7 @@ uint32_t ulTaskNotifyTake(int, TickType_t) {
     {
         std::unique_lock<std::mutex> lock(stream_wait_mutex);
         if (stream_wait_blocked) {
+            stream_wait_entered_flag = true;
             stream_wait_entered.notify_all();
             stream_wait_release.wait(lock, [] { return stream_wait_can_return; });
         }
@@ -241,6 +243,7 @@ void reset_stream_response()
     std::lock_guard<std::mutex> lock(stream_wait_mutex);
     stream_wait_action = {};
     stream_wait_blocked = false;
+    stream_wait_entered_flag = false;
     stream_wait_can_return = false;
 }
 
@@ -337,7 +340,8 @@ int main() {
     std::thread active_handler([&] { require(send(server, active) == ESP_OK, "active SSE handler completes"); });
     {
         std::unique_lock<std::mutex> lock(stream_wait_mutex);
-        stream_wait_entered.wait(lock);
+        require(stream_wait_entered.wait_for(lock, std::chrono::seconds(5), [] { return stream_wait_entered_flag; }),
+                "active SSE handler reaches its blocked wait");
     }
     auto overlap = stream_request(token);
     require(send(server, overlap) == ESP_OK && overlap.status == "409 Conflict", "SSE adapter rejects a second active client");
