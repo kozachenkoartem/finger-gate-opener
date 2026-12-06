@@ -156,20 +156,31 @@ target_compile_features(http_host_support PRIVATE cxx_std_17)
 target_include_directories(http_host_support PRIVATE ../main)
 target_link_libraries(http_host_support PRIVATE event_journal_core device_time_core device_network_core device_auth_core)
 
-add_executable(http_server_integration_test http_server_integration_test.cpp ../main/http_server.cpp
-    ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
-    ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/ota_journal.cpp
-    ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/mqtt_settings_restart.cpp ../main/ota_restart_safety.cpp
-    ../main/sse_session_state.cpp "${DEVICE_OTA_DIR}/src/target_esp.cpp"
-    $<TARGET_OBJECTS:http_host_support>)
-target_compile_features(http_server_integration_test PRIVATE cxx_std_17)
-target_compile_definitions(http_server_integration_test PRIVATE ESP_PLATFORM)
-target_compile_options(http_server_integration_test PRIVATE -ffunction-sections -fdata-sections)
-target_link_options(http_server_integration_test PRIVATE -Wl,--gc-sections)
-target_include_directories(http_server_integration_test PRIVATE http_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp"
-    "${DEVICE_OTA_DIR}/tests/fake_esp" ../main)
-target_link_libraries(http_server_integration_test PRIVATE host_cjson Threads::Threads OpenSSL::Crypto)
-add_test(NAME http_server_integration_test COMMAND http_server_integration_test)
+function(add_http_server_integration_test name transport)
+    set(sources http_server_integration_test.cpp ../main/http_server.cpp
+        ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
+        ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/ota_journal.cpp
+        ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/ota_restart_safety.cpp
+        "${DEVICE_OTA_DIR}/src/target_esp.cpp" $<TARGET_OBJECTS:http_host_support>)
+    if(transport STREQUAL "MQTT")
+        list(APPEND sources ../main/mqtt_settings.cpp ../main/mqtt_settings_restart.cpp)
+    elseif(transport STREQUAL "SSE")
+        list(APPEND sources ../main/sse_session_state.cpp ../main/sse_transport_adapter.cpp)
+    endif()
+    add_executable(${name} ${sources})
+    target_compile_features(${name} PRIVATE cxx_std_17)
+    target_compile_definitions(${name} PRIVATE ESP_PLATFORM CONFIG_FG_EVENT_TRANSPORT_${transport})
+    target_compile_options(${name} PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(${name} PRIVATE -Wl,--gc-sections)
+    target_include_directories(${name} PRIVATE http_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp"
+        "${DEVICE_OTA_DIR}/tests/fake_esp" ../main)
+    target_link_libraries(${name} PRIVATE host_cjson Threads::Threads OpenSSL::Crypto)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+add_http_server_integration_test(http_server_integration_test SSE)
+add_http_server_integration_test(http_server_mqtt_integration_test MQTT)
+add_http_server_integration_test(http_server_none_integration_test NONE)
 
 add_executable(auth_test
     auth_test.cpp
@@ -241,7 +252,7 @@ add_test(NAME event_stream_test COMMAND event_stream_test)
 add_executable(sse_session_test sse_session_test.cpp ../main/sse_session_state.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp)
 target_compile_features(sse_session_test PRIVATE cxx_std_17)
 target_include_directories(sse_session_test PRIVATE ../main)
-target_compile_definitions(sse_session_test PRIVATE FG_HTTP_SERVER_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/../main/http_server.cpp")
+target_compile_definitions(sse_session_test PRIVATE FG_SSE_ADAPTER_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/../main/sse_transport_adapter.cpp")
 add_test(NAME sse_session_test COMMAND sse_session_test)
 set_tests_properties(audit_events_test event_stream_test PROPERTIES TIMEOUT 20)
 

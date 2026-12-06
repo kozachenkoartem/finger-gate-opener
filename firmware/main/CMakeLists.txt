@@ -1,8 +1,10 @@
-set(FG_TRANSPORT_SRCS "mqtt_settings.cpp")
+set(FG_TRANSPORT_SRCS)
 set(FG_TRANSPORT_REQUIRES)
 if(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    list(APPEND FG_TRANSPORT_SRCS "mqtt_transport.cpp")
+    list(APPEND FG_TRANSPORT_SRCS "mqtt_settings.cpp" "mqtt_settings_restart.cpp" "mqtt_transport.cpp")
     list(APPEND FG_TRANSPORT_REQUIRES mqtt device_mqtt)
+elseif(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    list(APPEND FG_TRANSPORT_SRCS "sse_session_state.cpp" "sse_transport_adapter.cpp")
 endif()
 
 idf_component_register(SRCS "main.cpp"
@@ -21,10 +23,8 @@ idf_component_register(SRCS "main.cpp"
                               "hub_auth.cpp"
                               "api_router.cpp"
                               "http_server.cpp"
-                              "sse_session_state.cpp"
                               "tls_identity.cpp"
                               "config_store.cpp"
-                              "mqtt_settings_restart.cpp"
                               ${FG_TRANSPORT_SRCS}
                              "fingerprint_task.cpp"
                                "fingerprint_controller.cpp"

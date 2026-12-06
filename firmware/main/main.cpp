@@ -10,8 +10,8 @@
 #include "gate_actuator.hpp"
 #include "door_sensor.hpp"
 #include "config_store.hpp"
-#include "mqtt_settings.hpp"
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+#include "mqtt_settings.hpp"
 #include "mqtt_transport.hpp"
 #endif
 #include "audit_events.hpp"
@@ -197,10 +197,12 @@ extern "C" void app_main()
         fg::ota_boot_guard_fail();
     } else fg::ota_boot_guard_ready(fg::OtaBootHealth::kAudit);
     static fg::ConfigStore config(storage);
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     fg::MqttSettings active_mqtt;
     const fg::StoreResult mqtt_result = config.load_mqtt(&active_mqtt);
     if (mqtt_result != fg::StoreResult::Ok && mqtt_result != fg::StoreResult::NotFound)
         ESP_LOGW(kLogTag, "MQTT settings unavailable; MQTT is disabled until a valid reboot");
+#endif
     static fg::DoorSensor door_sensor(audit, config);
     door_sensor.start();
     static fg::HubCommandLedger hub_ledger(storage);
@@ -223,7 +225,11 @@ extern "C" void app_main()
     if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {
         fg::ota_boot_guard_ready(fg::OtaBootHealth::kNetwork);
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
         static fg::AdminServer admin(storage, config, active_mqtt, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
+#else
+        static fg::AdminServer admin(storage, config, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
+#endif
         admin.start();
     } else {
         fg::ota_boot_guard_fail();

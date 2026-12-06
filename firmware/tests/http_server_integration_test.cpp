@@ -33,6 +33,7 @@ std::vector<TickType_t> waits;
 void (*task_entry)(void*) = nullptr;
 void* task_context = nullptr;
 std::map<std::pair<std::string, httpd_method_t>, esp_err_t (*)(httpd_req_t*)> registered_handlers;
+std::map<std::pair<std::string, httpd_method_t>, httpd_handle_t> registered_servers;
 unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0;
 }
 
@@ -66,6 +67,7 @@ esp_err_t httpd_ssl_stop(httpd_handle_t) { return ESP_OK; }
 esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t* uri) {
     if (server == reinterpret_cast<void*>(1) && ++admin_route_count > admin_route_limit) return ESP_FAIL;
     registered_handlers[{uri->uri, uri->method}] = uri->handler;
+    registered_servers[{uri->uri, uri->method}] = server;
     return ESP_OK;
 }
 esp_err_t mdns_init() { return ESP_OK; }
@@ -217,12 +219,39 @@ int main() {
     fg::FingerprintTask fingerprint(storage, audit, hub, ledger);
     fg::DoorSensor door(audit, config);
     fg::TimeService time;
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     fg::AdminServer server(storage, config, {}, provisioning, fingerprint, door, audit, hub, ledger, time);
+#else
+    fg::AdminServer server(storage, config, provisioning, fingerprint, door, audit, hub, ledger, time);
+#endif
     fg::ota_restart_bind_gate(&fingerprint);
     server.start();
     require(task_entry != nullptr, "HTTP startup task created");
     task_entry(task_context);
     require(!registered_handlers.empty(), "HTTP routes registered");
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    require(started_servers == 2, "SSE build starts its dedicated HTTPS listener");
+    require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 1 &&
+                registered_servers.at({"/api/v1/events/stream", HTTP_GET}) == reinterpret_cast<void*>(2),
+            "SSE build registers the stream on the dedicated listener");
+    require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 0 &&
+                registered_handlers.count({"/api/mqtt", HTTP_POST}) == 0,
+            "SSE build does not register MQTT settings routes");
+#elif defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    require(started_servers == 1, "MQTT build starts no SSE listener");
+    require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 0,
+            "MQTT build does not register the SSE stream route");
+    require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 1 &&
+                registered_handlers.count({"/api/mqtt", HTTP_POST}) == 1,
+            "MQTT build registers its settings routes");
+#else
+    require(started_servers == 1, "NONE build starts no SSE listener");
+    require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 0,
+            "NONE build does not register the SSE stream route");
+    require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 0 &&
+                registered_handlers.count({"/api/mqtt", HTTP_POST}) == 0,
+            "NONE build does not register MQTT settings routes");
+#endif
     auto shell = request(HTTP_GET, "/");
     require(send(server, shell) == ESP_OK && shell.response == "<html>common shell</html>", "shared shell is served");
     cancelled_tasks = 0;
@@ -286,6 +315,7 @@ int main() {
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
 
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     notifications.clear();
     auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
                                  "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",
@@ -293,8 +323,9 @@ int main() {
     mqtt_settings.fail_send = true;
     require(send(server, mqtt_settings) == ESP_FAIL && mqtt_settings.status == "202 Accepted" &&
                 notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
-                                                        static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
+                                                         static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
             "committed MQTT settings notify the safe restart even when response send fails");
+#endif
 
     auto upload = request(HTTP_POST, "/api/ota/upload", "xx", cookie, "bad");
     upload.headers["Content-Type"] = "application/octet-stream";
