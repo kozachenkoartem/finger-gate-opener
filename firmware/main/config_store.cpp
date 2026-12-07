@@ -74,13 +74,13 @@ bool valid_hostname(const std::string& server)
     return false;
 }
 
-bool valid_ipv4(const std::string& server)
+bool valid_ipv4(const std::string& server, bool allow_leading_zeroes = true)
 {
     size_t offset = 0;
     for (unsigned part = 0; part < 4; ++part) {
         const size_t end = server.find('.', offset);
         const size_t length = (end == std::string::npos ? server.size() : end) - offset;
-        if (!length || length > 3) return false;
+        if (!length || length > 3 || (!allow_leading_zeroes && length > 1 && server[offset] == '0')) return false;
         unsigned value = 0;
         for (size_t index = offset; index < offset + length; ++index) {
             if (!std::isdigit(static_cast<unsigned char>(server[index]))) return false;
@@ -103,7 +103,7 @@ bool valid_ipv6(const std::string& server)
             if (!length) return false;
             const size_t dot = server.find('.', offset);
             if (dot < end) {
-                if (!allow_ipv4 || end != limit || !valid_ipv4(server.substr(offset, length))) return false;
+                if (!allow_ipv4 || end != limit || !valid_ipv4(server.substr(offset, length), false)) return false;
                 *groups += 2;
             } else {
                 if (length > 4) return false;

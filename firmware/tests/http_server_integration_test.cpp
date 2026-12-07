@@ -438,6 +438,9 @@ int main() {
     require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "403 Forbidden", "NTP changes require same origin");
     bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"::1:\"}", cookie, csrf);
     require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "400 Bad Request", "invalid NTP server is rejected");
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"::ffff:192.000.2.1\"}", cookie, csrf);
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "400 Bad Request",
+            "zero-prefixed embedded IPv4 NTP tail is rejected");
     storage.failed_put = "ntp_server";
     storage.persist_failure = true;
     notifications.clear();

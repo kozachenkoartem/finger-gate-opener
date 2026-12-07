@@ -227,10 +227,11 @@ void test_ntp_server_configuration_round_trip_and_validation()
     require(config.save_ntp_server("time.example") == fg::StoreResult::Ok, "hostname NTP setting persists");
     require(fg::ConfigStore(storage).load_ntp_server(&server) == fg::StoreResult::Ok && server == "time.example",
             "persisted NTP setting is loaded at startup");
-    for (const auto& value : {std::pair{"192.0.2.1", true}, std::pair{"2001:db8::1", true},
-                              std::pair{"::ffff:192.0.2.1", true}, std::pair{"1:2:3:4:5:6:7:8:", false},
-                              std::pair{"::1:", false}, std::pair{"1:2:3:4:5:6:7::8", false},
-                              std::pair{"192.0.2.1::", false}})
+    for (const auto& value : {std::pair{"192.0.2.1", true}, std::pair{"192.000.2.1", true},
+                               std::pair{"2001:db8::1", true},
+                               std::pair{"::ffff:192.0.2.1", true}, std::pair{"1:2:3:4:5:6:7:8:", false},
+                               std::pair{"::1:", false}, std::pair{"1:2:3:4:5:6:7::8", false},
+                               std::pair{"192.0.2.1::", false}, std::pair{"::ffff:192.000.2.1", false}})
         require(config.save_ntp_server(value.first) == (value.second ? fg::StoreResult::Ok : fg::StoreResult::Corrupt),
                 "IPv6 NTP server matches the validation table");
     require(config.save_ntp_server("time.example\n") == fg::StoreResult::Corrupt,
@@ -241,9 +242,12 @@ void test_ntp_server_configuration_round_trip_and_validation()
             "malformed hostname and IP NTP servers are rejected");
     require(config.save_ntp_server(std::string(254, 'a')) == fg::StoreResult::Corrupt,
             "overlong NTP server is rejected");
-    storage.put("ntp_server", {1, 4, ':', ':', '1', ':'});
+    const std::string invalid_embedded_ipv4 = "::ffff:192.000.2.1";
+    std::vector<uint8_t> invalid_record{1, static_cast<uint8_t>(invalid_embedded_ipv4.size())};
+    invalid_record.insert(invalid_record.end(), invalid_embedded_ipv4.begin(), invalid_embedded_ipv4.end());
+    storage.put("ntp_server", invalid_record);
     require(config.load_ntp_server(&server) == fg::StoreResult::Corrupt,
-            "invalid persisted IPv6 NTP setting is rejected at startup");
+            "invalid persisted embedded IPv4 NTP setting is rejected at startup");
 }
 
 void test_ntp_server_requires_acknowledged_write()
