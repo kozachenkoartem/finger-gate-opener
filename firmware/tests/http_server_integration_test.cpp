@@ -1,8 +1,13 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <chrono>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "http_server.hpp"
 #include "config_store.hpp"
@@ -24,16 +29,25 @@ bool fail_task = false, fail_flash_write = false;
 uint32_t image_length = 2;
 unsigned aborts = 0, selections = 0;
 unsigned restart_count = 0, shutdown_attempts = 0, delay_count = 0, drain_delays = 0, cancelled_tasks = 0;
+unsigned settings_restart_tasks = 0;
 uint32_t pending_notification = 0;
 uint32_t random_counter = 42;
 std::vector<std::string> trace;
 esp_partition_t running{0x10, 0, 4096, "ota_0"}, next{0x11, 4096, 4096, "ota_1"};
 std::vector<unsigned> notifications;
 std::vector<TickType_t> waits;
+std::vector<std::string> stream_chunks;
+unsigned terminal_chunks = 0;
+std::function<void()> stream_wait_action;
+std::mutex stream_wait_mutex;
+std::condition_variable stream_wait_entered, stream_wait_release;
+bool stream_wait_blocked = false, stream_wait_entered_flag = false, stream_wait_can_return = false;
 void (*task_entry)(void*) = nullptr;
 void* task_context = nullptr;
 std::map<std::pair<std::string, httpd_method_t>, esp_err_t (*)(httpd_req_t*)> registered_handlers;
-unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0;
+std::map<std::pair<std::string, httpd_method_t>, httpd_handle_t> registered_servers;
+std::map<std::pair<std::string, httpd_method_t>, void*> registered_contexts;
+unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0, stopped_servers = 0;
 }
 
 size_t httpd_req_get_hdr_value_len(httpd_req_t* req, const char* name) { return req->headers[name].size(); }
@@ -54,7 +68,11 @@ esp_err_t httpd_resp_send(httpd_req_t* req, const char* s, long n) {
     if (req->block_send) task_entry(task_context);
     return req->fail_send ? ESP_FAIL : ESP_OK;
 }
-esp_err_t httpd_resp_send_chunk(httpd_req_t*, const char*, long) { return ESP_OK; }
+esp_err_t httpd_resp_send_chunk(httpd_req_t*, const char* data, long size) {
+    if (data) stream_chunks.emplace_back(data, size);
+    else ++terminal_chunks;
+    return ESP_OK;
+}
 esp_err_t httpd_resp_sendstr_chunk(httpd_req_t*, const char*) { return ESP_OK; }
 esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t* config) {
     ++started_servers;
@@ -62,10 +80,12 @@ esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t* conf
     *server = reinterpret_cast<void*>(static_cast<uintptr_t>(started_servers));
     return ESP_OK;
 }
-esp_err_t httpd_ssl_stop(httpd_handle_t) { return ESP_OK; }
+esp_err_t httpd_ssl_stop(httpd_handle_t) { ++stopped_servers; return ESP_OK; }
 esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t* uri) {
     if (server == reinterpret_cast<void*>(1) && ++admin_route_count > admin_route_limit) return ESP_FAIL;
     registered_handlers[{uri->uri, uri->method}] = uri->handler;
+    registered_servers[{uri->uri, uri->method}] = server;
+    registered_contexts[{uri->uri, uri->method}] = uri->user_ctx;
     return ESP_OK;
 }
 esp_err_t mdns_init() { return ESP_OK; }
@@ -74,8 +94,9 @@ esp_err_t mdns_instance_name_set(const char*) { return ESP_OK; }
 esp_err_t mdns_service_add(const char*, const char*, const char*, int, void*, size_t) { return ESP_OK; }
 const char* esp_err_to_name(int) { return "error"; }
 int64_t esp_timer_get_time() { return clock_ms * 1000; }
-int xTaskCreate(void (*fn)(void*), const char*, unsigned, void* ctx, UBaseType_t, TaskHandle_t* out) {
+int xTaskCreate(void (*fn)(void*), const char* name, unsigned, void* ctx, UBaseType_t, TaskHandle_t* out) {
     if (fail_task) return 0;
+    if (std::strcmp(name, "mqtt_restart") == 0) ++settings_restart_tasks;
     task_entry=fn; task_context=ctx; if (out) *out=reinterpret_cast<void*>(1); return pdPASS;
 }
 int xTaskNotify(TaskHandle_t, uint32_t cmd, eNotifyAction) { notifications.push_back(cmd); pending_notification = cmd; return pdTRUE; }
@@ -92,7 +113,20 @@ void vTaskDelete(TaskHandle_t) { ++cancelled_tasks; }
 void esp_restart() { require(shutdown_attempts >= 3 && inhibited && hold, "restart requires safe gate and retained hold"); ++restart_count; }
 TaskHandle_t xTaskGetCurrentTaskHandle() { return nullptr; }
 void xTaskNotifyGive(TaskHandle_t) {}
-uint32_t ulTaskNotifyTake(int, TickType_t) { return 0; }
+uint32_t ulTaskNotifyTake(int, TickType_t) {
+    std::function<void()> action;
+    {
+        std::unique_lock<std::mutex> lock(stream_wait_mutex);
+        if (stream_wait_blocked) {
+            stream_wait_entered_flag = true;
+            stream_wait_entered.notify_all();
+            stream_wait_release.wait(lock, [] { return stream_wait_can_return; });
+        }
+        action = std::move(stream_wait_action);
+    }
+    if (action) action();
+    return 0;
+}
 const esp_app_desc_t* esp_app_get_description() { return nullptr; }
 const esp_partition_t* esp_ota_get_running_partition() { return &running; }
 const esp_partition_t* esp_ota_get_boot_partition() { return &running; }
@@ -146,7 +180,7 @@ bool GateActuator::force_inactive() { ++shutdown_attempts; return shutdown_attem
 std::string FingerprintTask::snapshot_json() { return "{}"; }
 std::string FingerprintTask::gate_pulse_json() { return "{}"; }
 CommandReceipt FingerprintTask::set_gate_pulse(uint32_t) { return {}; }
-CommandReceipt FingerprintTask::submit(const FingerprintCommand&) { return {}; }
+CommandReceipt FingerprintTask::submit(const FingerprintCommand&) { return {1, {}}; }
 DoorSensor::DoorSensor(AuditPublisher& audit, ConfigStore& settings) : owner_(settings, audit) {}
 uint64_t DoorSensor::configure(DoorSensorConfig) { return 0; }
 uint64_t DoorSensor::command_boot_id() const { return 0; }
@@ -163,6 +197,10 @@ class TestStorage final : public fg::KeyValueStore {
 public:
     fg::StoreResult get(const std::string& key, std::vector<uint8_t>* value) const override { return backing.get(key, value); }
     fg::StoreResult put(const std::string& key, const std::vector<uint8_t>& value) override {
+        if (key == failed_put) {
+            if (persist_failure) backing.put(key, value);
+            return fg::StoreResult::Failed;
+        }
         const auto result = backing.put(key, value);
         if (key == "ota_attempt" && ++ota_writes == fail_ota_write) return fg::StoreResult::Failed;
         return result;
@@ -170,6 +208,8 @@ public:
     fg::StoreResult erase(const std::string& key) override { return backing.erase(key); }
     fg::MemoryKeyValueStore backing;
     unsigned ota_writes = 0, fail_ota_write = 0;
+    std::string failed_put;
+    bool persist_failure = false;
 };
 
 httpd_req_t request(httpd_method_t method, const char* uri, const std::string& body = {},
@@ -200,8 +240,27 @@ esp_err_t send(fg::AdminServer& server, httpd_req_t& req)
     const std::string uri = req.uri;
     const auto handler = registered_handlers.find({uri.substr(0, uri.find('?')), req.method});
     require(handler != registered_handlers.end(), "HTTP route registered");
-    req.user_ctx = &server;
+    req.user_ctx = registered_contexts.at({uri.substr(0, uri.find('?')), req.method});
     return handler->second(&req);
+}
+
+void reset_stream_response()
+{
+    stream_chunks.clear();
+    terminal_chunks = 0;
+    std::lock_guard<std::mutex> lock(stream_wait_mutex);
+    stream_wait_action = {};
+    stream_wait_blocked = false;
+    stream_wait_entered_flag = false;
+    stream_wait_can_return = false;
+}
+
+httpd_req_t stream_request(const std::string& token, const std::string& cursor = {})
+{
+    auto request = ::request(HTTP_GET, "/api/v1/events/stream");
+    request.headers["Authorization"] = "Bearer " + token;
+    request.headers["Last-Event-ID"] = cursor;
+    return request;
 }
 }
 
@@ -217,12 +276,97 @@ int main() {
     fg::FingerprintTask fingerprint(storage, audit, hub, ledger);
     fg::DoorSensor door(audit, config);
     fg::TimeService time;
-    fg::AdminServer server(storage, provisioning, fingerprint, door, audit, hub, ledger, time);
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    const fg::MqttRuntimeStatus mqtt_status{true, true, "connection_lost", 7, 11, 13};
+    fg::AdminServer server(storage, config, {true, "broker", 1883, "gate", "mqtt-secret", "site/gate"}, provisioning, fingerprint, door, audit, hub, ledger, time,
+                           [mqtt_status] { return mqtt_status; });
+#else
+    fg::AdminServer server(storage, config, provisioning, fingerprint, door, audit, hub, ledger, time);
+#endif
     fg::ota_restart_bind_gate(&fingerprint);
     server.start();
     require(task_entry != nullptr, "HTTP startup task created");
     task_entry(task_context);
-    require(!registered_handlers.empty(), "HTTP routes registered");
+    require(!registered_handlers.empty() && stopped_servers == 0, "HTTP registers every route without stopping the server");
+    require(registered_handlers.count({"/api/v1/events", HTTP_GET}) == 1 &&
+                registered_handlers.count({"/api/v1/gate/open", HTTP_POST}) == 1,
+            "hub events and gate routes remain registered");
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    require(started_servers == 2, "SSE build starts its dedicated HTTPS listener");
+    require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 1 &&
+                registered_servers.at({"/api/v1/events/stream", HTTP_GET}) == reinterpret_cast<void*>(2),
+            "SSE build registers the stream on the dedicated listener");
+    require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 0 &&
+                registered_handlers.count({"/api/mqtt", HTTP_POST}) == 0,
+            "SSE build does not register MQTT settings routes");
+#elif defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    require(started_servers == 1, "MQTT build starts no SSE listener");
+    require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 0,
+            "MQTT build does not register the SSE stream route");
+    require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 1 &&
+                registered_handlers.count({"/api/mqtt", HTTP_POST}) == 1,
+            "MQTT build registers its settings routes");
+#else
+    require(started_servers == 1, "NONE build starts no SSE listener");
+    require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 0,
+            "NONE build does not register the SSE stream route");
+    require(registered_handlers.count({"/api/mqtt", HTTP_GET}) == 0 &&
+                registered_handlers.count({"/api/mqtt", HTTP_POST}) == 0,
+            "NONE build does not register MQTT settings routes");
+#endif
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    auto unauthenticated_stream = stream_request(std::string(64, '0'));
+    require(send(server, unauthenticated_stream) == ESP_OK && unauthenticated_stream.status == "401 Unauthorized",
+            "SSE adapter rejects requests without a bearer token");
+
+    std::string token;
+    require(hub.create_or_rotate(&token) == fg::HubAuthResult::Ok, "create SSE bearer token");
+    fg::AuditRecord replay_first;
+    replay_first.type = fg::AuditType::Access;
+    replay_first.result = fg::AuditResultCode::Granted;
+    replay_first.source = fg::AuditSource::Fingerprint;
+    replay_first.slot = 41;
+    fg::AuditRecord replay_second = replay_first;
+    replay_second.slot = 42;
+    require(audit.append(replay_first) && audit.append(replay_second), "persist SSE replay records");
+    reset_stream_response();
+    {
+        std::lock_guard<std::mutex> lock(stream_wait_mutex);
+        stream_wait_action = [&] { require(hub.create_or_rotate(&token) == fg::HubAuthResult::Ok, "rotate SSE token"); };
+    }
+    auto replay = stream_request(token, "1:1");
+    require(send(server, replay) == ESP_OK && replay.response_type == "text/event-stream" && terminal_chunks == 1 &&
+                stream_chunks.size() == 1 && stream_chunks.front().find("\"slot\":42") != std::string::npos,
+            "SSE adapter replays after Last-Event-ID then terminates on token rotation");
+
+    auto stale_cursor = stream_request(token, "1:1");
+    require(audit.clear(), "clear audit before stale SSE cursor");
+    require(send(server, stale_cursor) == ESP_OK && stale_cursor.status == "409 Conflict",
+            "SSE adapter rejects a reset-required Last-Event-ID");
+
+    reset_stream_response();
+    auto active = stream_request(token);
+    {
+        std::lock_guard<std::mutex> lock(stream_wait_mutex);
+        stream_wait_blocked = true;
+    }
+    std::thread active_handler([&] { require(send(server, active) == ESP_OK, "active SSE handler completes"); });
+    {
+        std::unique_lock<std::mutex> lock(stream_wait_mutex);
+        require(stream_wait_entered.wait_for(lock, std::chrono::seconds(5), [] { return stream_wait_entered_flag; }),
+                "active SSE handler reaches its blocked wait");
+    }
+    auto overlap = stream_request(token);
+    require(send(server, overlap) == ESP_OK && overlap.status == "409 Conflict", "SSE adapter rejects a second active client");
+    {
+        std::lock_guard<std::mutex> lock(stream_wait_mutex);
+        stream_wait_action = [&] { require(hub.revoke() == fg::HubAuthResult::Ok, "revoke SSE token"); };
+        stream_wait_can_return = true;
+    }
+    stream_wait_release.notify_all();
+    active_handler.join();
+    require(terminal_chunks == 1, "SSE adapter sends a terminal chunk after token revocation");
+#endif
     auto shell = request(HTTP_GET, "/");
     require(send(server, shell) == ESP_OK && shell.response == "<html>common shell</html>", "shared shell is served");
     cancelled_tasks = 0;
@@ -231,6 +375,9 @@ int main() {
             "shared stylesheet is accessible before login");
     auto missing = request(HTTP_GET, "/api/session");
     require(send(server, missing) == ESP_OK && missing.status == "401 Unauthorized", "no session rejected");
+    auto unauthenticated_ntp = request(HTTP_GET, "/api/ntp");
+    require(send(server, unauthenticated_ntp) == ESP_OK && unauthenticated_ntp.status == "401 Unauthorized",
+            "NTP settings require a session");
     auto private_events = request(HTTP_GET, "/api/device/events");
     require(send(server, private_events) == ESP_OK && private_events.status == "401 Unauthorized", "journal requires session");
 
@@ -257,6 +404,15 @@ int main() {
     require(send(server, login) == ESP_OK && login.status == "200 OK", "new password accepted");
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
+
+    std::string hub_token;
+    require(hub.create_or_rotate(&hub_token) == fg::HubAuthResult::Ok, "create hub token for registered routes");
+    auto hub_events = request(HTTP_GET, "/api/v1/events");
+    hub_events.headers["Authorization"] = "Bearer " + hub_token;
+    require(send(server, hub_events) == ESP_OK && hub_events.status == "200 OK", "hub events route works after registration");
+    auto hub_gate = request(HTTP_POST, "/api/v1/gate/open", "{\"request_id\":\"route-capacity-test\"}");
+    hub_gate.headers["Authorization"] = "Bearer " + hub_token;
+    require(send(server, hub_gate) == ESP_OK && hub_gate.status == "202 Accepted", "hub gate route works after registration");
     auto cross_delete = request(HTTP_DELETE, "/api/hub/token", {}, cookie, csrf);
     cross_delete.headers["Origin"] = "https://other.example";
     require(send(server, cross_delete) == ESP_OK && cross_delete.status == "403 Forbidden", "cross-origin DELETE denied");
@@ -285,6 +441,71 @@ int main() {
     require(send(server, login) == ESP_OK && login.status == "200 OK", "login after expiry");
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
+
+    auto ntp = request(HTTP_GET, "/api/ntp", {}, cookie);
+    require(send(server, ntp) == ESP_OK && ntp.status == "200 OK" && ntp.response == "{\"server\":\"pool.ntp.org\"}",
+            "NTP settings return the configured default server");
+    auto bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, "bad");
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "403 Forbidden", "NTP changes require CSRF");
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    bad_ntp.headers["Origin"] = "https://other.example";
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "403 Forbidden", "NTP changes require same origin");
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"::1:\"}", cookie, csrf);
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "400 Bad Request", "invalid NTP server is rejected");
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"::ffff:192.000.2.1\"}", cookie, csrf);
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "400 Bad Request",
+            "zero-prefixed embedded IPv4 NTP tail is rejected");
+    storage.failed_put = "ntp_server";
+    storage.persist_failure = true;
+    notifications.clear();
+    auto ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    require(send(server, ntp_update) == ESP_OK && ntp_update.status == "503 Service Unavailable" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Cancel)}),
+            "ambiguous NTP write cancels instead of finalizing a restart");
+    storage.failed_put.clear();
+    storage.persist_failure = false;
+
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    auto mqtt_status_response = request(HTTP_GET, "/api/mqtt", {}, cookie);
+    require(send(server, mqtt_status_response) == ESP_OK && mqtt_status_response.status == "200 OK" &&
+                mqtt_status_response.response.find("\"configured\":true") != std::string::npos &&
+                mqtt_status_response.response.find("\"connected\":true") != std::string::npos &&
+                mqtt_status_response.response.find("\"last_error\":\"connection_lost\"") != std::string::npos &&
+                mqtt_status_response.response.find("\"reconnect_count\":7") != std::string::npos &&
+                mqtt_status_response.response.find("\"delivery_errors\":11") != std::string::npos &&
+                mqtt_status_response.response.find("\"dropped\":13") != std::string::npos &&
+                mqtt_status_response.response.find("mqtt-secret") == std::string::npos,
+            "MQTT status is credential-free and exposes runtime diagnostics");
+    notifications.clear();
+    const std::string invalid_utf8_mqtt_body = "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"" +
+                                                std::string("\xc2") + "\",\"topic_prefix\":\"home/gate/front\"}";
+    auto invalid_utf8_mqtt = request(HTTP_POST, "/api/mqtt", invalid_utf8_mqtt_body, cookie, csrf);
+    require(send(server, invalid_utf8_mqtt) == ESP_OK && invalid_utf8_mqtt.status == "400 Bad Request" && notifications.empty(),
+            "invalid UTF-8 MQTT POST does not save settings or schedule a reboot");
+    notifications.clear();
+    auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
+                                  "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",
+                                  cookie, csrf);
+    mqtt_settings.fail_send = true;
+    require(send(server, mqtt_settings) == ESP_FAIL && mqtt_settings.status == "202 Accepted" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
+                                                        static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
+            "committed MQTT settings notify the safe restart even when response send fails");
+    const unsigned restart_tasks_before_ntp = settings_restart_tasks;
+    ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    require(send(server, ntp_update) == ESP_OK && ntp_update.status == "409 Conflict" &&
+                settings_restart_tasks == restart_tasks_before_ntp,
+            "pending MQTT restart rejects NTP without allocating a second restart task");
+#else
+    notifications.clear();
+    ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    ntp_update.fail_send = true;
+    require(send(server, ntp_update) == ESP_FAIL && ntp_update.status == "202 Accepted" &&
+                ntp_update.response == "{\"reboot_required\":true}" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
+                                                        static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
+            "NTP retry after cancellation uses the response-aware safe restart admission");
+#endif
 
     auto upload = request(HTTP_POST, "/api/ota/upload", "xx", cookie, "bad");
     upload.headers["Content-Type"] = "application/octet-stream";

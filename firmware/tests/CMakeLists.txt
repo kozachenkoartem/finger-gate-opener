@@ -89,6 +89,7 @@ add_test(NAME provisioning_state_test COMMAND provisioning_state_test)
 add_executable(config_store_test
     config_store_test.cpp
     ../main/config_store.cpp
+    ../main/mqtt_settings.cpp
     ../main/door_sensor.cpp
     ../main/time_service.cpp
     ../main/audit_events.cpp
@@ -101,6 +102,11 @@ target_compile_features(config_store_test PRIVATE cxx_std_17)
 target_include_directories(config_store_test PRIVATE ../main)
 
 add_test(NAME config_store_test COMMAND config_store_test)
+
+add_executable(mqtt_settings_test mqtt_settings_test.cpp ../main/mqtt_settings.cpp ../main/config_store.cpp)
+target_compile_features(mqtt_settings_test PRIVATE cxx_std_17)
+target_include_directories(mqtt_settings_test PRIVATE ../main)
+add_test(NAME mqtt_settings_test COMMAND mqtt_settings_test)
 
 add_executable(indicator_test
     indicator_test.cpp
@@ -121,7 +127,7 @@ target_compile_features(gate_actuator_test PRIVATE cxx_std_17)
 target_include_directories(gate_actuator_test PRIVATE gate_actuator_fakes ../main)
 add_test(NAME gate_actuator_test COMMAND gate_actuator_test)
 
-add_executable(door_sensor_test door_sensor_test.cpp ../main/door_sensor.cpp ../main/config_store.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
+add_executable(door_sensor_test door_sensor_test.cpp ../main/door_sensor.cpp ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
 target_compile_features(door_sensor_test PRIVATE cxx_std_17)
 target_include_directories(door_sensor_test PRIVATE ../main)
 add_test(NAME door_sensor_test COMMAND door_sensor_test)
@@ -136,7 +142,7 @@ target_link_libraries(api_router_test PRIVATE host_cjson)
 add_test(NAME api_router_test COMMAND api_router_test)
 
 add_executable(network_provisioning_integration_test network_provisioning_integration_test.cpp
-    ../main/provisioning.cpp ../main/config_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp
+    ../main/provisioning.cpp ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp
     ../main/api_router.cpp
     "${DEVICE_NETWORK_DIR}/src/owner.cpp" "${DEVICE_NETWORK_DIR}/tests/fake_esp/fake_network.cpp")
 target_compile_features(network_provisioning_integration_test PRIVATE cxx_std_17)
@@ -150,20 +156,32 @@ target_compile_features(http_host_support PRIVATE cxx_std_17)
 target_include_directories(http_host_support PRIVATE ../main)
 target_link_libraries(http_host_support PRIVATE event_journal_core device_time_core device_network_core device_auth_core)
 
-add_executable(http_server_integration_test http_server_integration_test.cpp ../main/http_server.cpp
-    ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
-    ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/ota_journal.cpp
-    ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/ota_restart_safety.cpp
-    ../main/sse_session_state.cpp "${DEVICE_OTA_DIR}/src/target_esp.cpp"
-    $<TARGET_OBJECTS:http_host_support>)
-target_compile_features(http_server_integration_test PRIVATE cxx_std_17)
-target_compile_definitions(http_server_integration_test PRIVATE ESP_PLATFORM)
-target_compile_options(http_server_integration_test PRIVATE -ffunction-sections -fdata-sections)
-target_link_options(http_server_integration_test PRIVATE -Wl,--gc-sections)
-target_include_directories(http_server_integration_test PRIVATE http_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp"
-    "${DEVICE_OTA_DIR}/tests/fake_esp" ../main)
-target_link_libraries(http_server_integration_test PRIVATE host_cjson Threads::Threads OpenSSL::Crypto)
-add_test(NAME http_server_integration_test COMMAND http_server_integration_test)
+function(add_http_server_integration_test name transport)
+    set(sources http_server_integration_test.cpp ../main/http_server.cpp
+        ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
+        ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/ota_journal.cpp
+        ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/ota_restart_safety.cpp
+        ../main/mqtt_settings.cpp
+        ../main/mqtt_settings_restart.cpp
+        "${DEVICE_OTA_DIR}/src/target_esp.cpp" $<TARGET_OBJECTS:http_host_support>)
+    if(transport STREQUAL "MQTT")
+    elseif(transport STREQUAL "SSE")
+        list(APPEND sources ../main/sse_session_state.cpp ../main/sse_transport_adapter.cpp)
+    endif()
+    add_executable(${name} ${sources})
+    target_compile_features(${name} PRIVATE cxx_std_17)
+    target_compile_definitions(${name} PRIVATE ESP_PLATFORM CONFIG_FG_EVENT_TRANSPORT_${transport})
+    target_compile_options(${name} PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(${name} PRIVATE -Wl,--gc-sections)
+    target_include_directories(${name} PRIVATE http_fakes "${DEVICE_NETWORK_DIR}/tests/fake_esp"
+        "${DEVICE_OTA_DIR}/tests/fake_esp" ../main)
+    target_link_libraries(${name} PRIVATE host_cjson Threads::Threads OpenSSL::Crypto)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+add_http_server_integration_test(http_server_integration_test SSE)
+add_http_server_integration_test(http_server_mqtt_integration_test MQTT)
+add_http_server_integration_test(http_server_none_integration_test NONE)
 
 add_executable(auth_test
     auth_test.cpp
@@ -194,7 +212,7 @@ target_include_directories(fingerprint_controller_test PRIVATE ../main)
 add_test(NAME fingerprint_controller_test COMMAND fingerprint_controller_test)
 
 add_executable(wifi_state_test wifi_state_test.cpp
-    ../main/config_store.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
+    ../main/config_store.cpp ../main/mqtt_settings.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/user_store.cpp ../main/finger_gate_model.cpp)
 target_sources(wifi_state_test PRIVATE ../main/door_sensor.cpp)
 target_compile_features(wifi_state_test PRIVATE cxx_std_17)
 target_include_directories(wifi_state_test PRIVATE ../main)
@@ -228,6 +246,14 @@ target_compile_features(audit_event_format_test PRIVATE cxx_std_17)
 target_include_directories(audit_event_format_test PRIVATE ../main)
 add_test(NAME audit_event_format_test COMMAND audit_event_format_test)
 
+add_executable(mqtt_transport_test mqtt_transport_test.cpp
+    ../main/mqtt_transport.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/time_service.cpp)
+target_compile_features(mqtt_transport_test PRIVATE cxx_std_17)
+target_include_directories(mqtt_transport_test PRIVATE ../main "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_mqtt/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_mqtt/tests/fake_esp")
+target_sources(mqtt_transport_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_mqtt/src/client.cpp")
+add_test(NAME mqtt_transport_test COMMAND mqtt_transport_test)
+
 add_executable(event_stream_test event_stream_test.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp)
 target_compile_features(event_stream_test PRIVATE cxx_std_17)
 target_include_directories(event_stream_test PRIVATE ../main)
@@ -235,7 +261,7 @@ add_test(NAME event_stream_test COMMAND event_stream_test)
 add_executable(sse_session_test sse_session_test.cpp ../main/sse_session_state.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp)
 target_compile_features(sse_session_test PRIVATE cxx_std_17)
 target_include_directories(sse_session_test PRIVATE ../main)
-target_compile_definitions(sse_session_test PRIVATE FG_HTTP_SERVER_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/../main/http_server.cpp")
+target_compile_definitions(sse_session_test PRIVATE FG_SSE_ADAPTER_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/../main/sse_transport_adapter.cpp")
 add_test(NAME sse_session_test COMMAND sse_session_test)
 set_tests_properties(audit_events_test event_stream_test PROPERTIES TIMEOUT 20)
 

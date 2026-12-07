@@ -51,11 +51,14 @@ const char* hub_command_state_name(HubCommandState state)
 constexpr char kLogTag[] = "admin_https";
 constexpr size_t kMaxHeader = 1024;
 constexpr uint32_t kServerStartupStack = 12288;
-constexpr size_t kAdminRouteLimit = 35;
-constexpr TickType_t kSseSenderWakePeriod = pdMS_TO_TICKS(1000);
-constexpr uint16_t kSsePort = 8443;
+constexpr size_t kAdminCommonRouteCount = 37;
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+constexpr size_t kAdminTransportRouteCount = 2;
+#else
+constexpr size_t kAdminTransportRouteCount = 0;
+#endif
+constexpr size_t kAdminRouteLimit = kAdminCommonRouteCount + kAdminTransportRouteCount;
 constexpr uint16_t kAdminControlPort = 32768;
-constexpr uint16_t kSseControlPort = 32769;
 constexpr uint64_t kOtaTotalTimeoutMs = 300000;
 constexpr uint64_t kOtaIdleTimeoutMs = 10000;
 constexpr uint32_t kOtaRestartStack = 4096;
@@ -188,13 +191,28 @@ esp_err_t auth_response(httpd_req_t* request, AuthResult result)
 
 }
 
-AdminServer::AdminServer(KeyValueStore& storage, Provisioning& provisioning, FingerprintTask& fingerprints,
-                         DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
-                         HubCommandLedger& hub_ledger, TimeService& time_service)
-    : storage_(storage), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
-      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), auth_(storage),
-      auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
-      network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"}) {}
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, MqttSettings active_mqtt, Provisioning& provisioning,
+#else
+AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, Provisioning& provisioning,
+#endif
+                           FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
+                           HubCommandLedger& hub_ledger, TimeService& time_service
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+                           , MqttStatusProvider mqtt_status
+#endif
+                           )
+    : storage_(storage), config_(config), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
+      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), settings_restart_(settings_restart_port_),
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+      mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)), mqtt_status_(std::move(mqtt_status)),
+#endif
+      auth_(storage), auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
+      network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"})
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+      , sse_transport_(audit_, hub_auth_)
+#endif
+      {}
 
 std::string AdminServer::maintenance_json() { return provisioning_.maintenance_json(); }
 bool AdminServer::maintenance_allowed(httpd_req_t* request) { return provisioning_.ap_active() && request_from_ap_subnet(request); }
@@ -211,31 +229,6 @@ void AdminServer::auth_observer(void* context, device_web::AuthEvent event, Auth
                                  : (authentication ? AuditResultCode::Rejected : AuditResultCode::Failed);
     static_cast<AdminServer*>(context)->publish(AuditType::Authentication, code);
 }
-
-struct SseWakeTarget {
-    explicit SseWakeTarget(uint32_t value) : generation(value) {}
-
-    void wake() const
-    {
-        if (const TaskHandle_t task = handler.load()) xTaskNotifyGive(task);
-    }
-
-    const uint32_t generation;
-    std::atomic<TaskHandle_t> handler{nullptr};
-};
-
-class HttpSseTransport final : public SseTransport {
-public:
-    explicit HttpSseTransport(httpd_req_t* request) : request_(request) {}
-
-    bool send(const std::string& frame) override
-    {
-        return httpd_resp_send_chunk(request_, frame.data(), frame.size()) == ESP_OK;
-    }
-
-private:
-    httpd_req_t* request_;
-};
 
 void AdminServer::publish(AuditType type, AuditResultCode result, AuditSource source)
 {
@@ -268,7 +261,6 @@ void AdminServer::task_entry(void* context)
 esp_err_t AdminServer::initialize()
 {
     if (auth_.initialize() != AuthResult::Ok || !identity_.initialize(storage_, provisioning_.hostname())) return ESP_FAIL;
-    stopping_.store(false);
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.httpd.ctrl_port = kAdminControlPort;
     config.httpd.max_uri_handlers = kAdminRouteLimit;
@@ -285,13 +277,17 @@ esp_err_t AdminServer::initialize()
     ESP_RETURN_ON_ERROR(httpd_ssl_start(&server_, &config), kLogTag, "TLS server start failed");
     struct Route { const char* uri; httpd_method_t method; };
     for (const Route route : {Route{"/", HTTP_GET}, {"/device/style.css", HTTP_GET}, {"/device/extension.js", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
-                            {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
+                             {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
+                             {"/api/ntp", HTTP_GET}, {"/api/ntp", HTTP_POST},
                             {"/api/wifi", HTTP_POST}, {"/api/acknowledge", HTTP_POST},
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
                             {"/api/enrollment/cancel", HTTP_POST}, {"/api/users/rename", HTTP_POST},
                              {"/api/users/role", HTTP_POST}, {"/api/users/delete", HTTP_POST},
                                 {"/api/network/recovery", HTTP_POST}, {"/api/network/ap-password", HTTP_POST},
-                               {"/api/door-sensor", HTTP_POST}, {"/api/gate-pulse", HTTP_GET},
+                             {"/api/door-sensor", HTTP_POST}, {"/api/gate-pulse", HTTP_GET},
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+                             {"/api/mqtt", HTTP_GET}, {"/api/mqtt", HTTP_POST},
+#endif
                                {"/api/gate-pulse", HTTP_POST}, {"/api/maintenance", HTTP_GET},
                                {"/api/maintenance", HTTP_POST}, {"/api/maintenance", HTTP_DELETE},
                                {"/api/ota/upload", HTTP_POST}, {"/api/ota", HTTP_GET},
@@ -310,32 +306,10 @@ esp_err_t AdminServer::initialize()
         if (result != ESP_OK) { httpd_ssl_stop(server_); server_ = nullptr; return result; }
     }
     ota_boot_guard_ready(OtaBootHealth::kAdmin);
-    httpd_ssl_config_t sse_config = HTTPD_SSL_CONFIG_DEFAULT();
-    sse_config.httpd.ctrl_port = kSseControlPort;
-    sse_config.port_secure = kSsePort;
-    sse_config.httpd.max_uri_handlers = 1;
-    sse_config.httpd.max_open_sockets = 1;
-    sse_config.httpd.send_wait_timeout = 1;
-    sse_config.httpd.max_resp_headers = 12;
-    sse_config.httpd.stack_size = 8192;
-    sse_config.tls_handshake_timeout_ms = 5000;
-    sse_config.servercert = identity_.certificate().data();
-    sse_config.servercert_len = identity_.certificate().size();
-    sse_config.prvtkey_pem = identity_.private_key().data();
-    sse_config.prvtkey_len = identity_.private_key().size();
-    if (httpd_ssl_start(&sse_server_, &sse_config) != ESP_OK) {
-        sse_server_ = nullptr;
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    if (sse_transport_.start(identity_) != ESP_OK)
         ESP_LOGE(kLogTag, "SSE HTTPS unavailable; administration remains active");
-    } else {
-        const httpd_uri_t route = {.uri = "/api/v1/events/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = this};
-        if (httpd_register_uri_handler(sse_server_, &route) != ESP_OK) {
-            stopping_.store(true);
-            httpd_ssl_stop(sse_server_);
-            sse_server_ = nullptr;
-            stopping_.store(false);
-            ESP_LOGE(kLogTag, "SSE route unavailable; administration remains active");
-        }
-    }
+#endif
     ESP_LOGI(kLogTag, "HTTPS ready: https://%s.local/ (or device IP)", provisioning_.hostname().c_str());
     // Объявляем только реально работающий HTTPS-сервис, один раз на загрузку.
     const esp_err_t result = device_web::announce_https(provisioning_.hostname(), "Finger Gate", 443);
@@ -348,106 +322,15 @@ esp_err_t AdminServer::handler(httpd_req_t* request)
     return static_cast<AdminServer*>(request->user_ctx)->handle(request);
 }
 
-esp_err_t AdminServer::stream_handler(httpd_req_t* request)
-{
-    return static_cast<AdminServer*>(request->user_ctx)->handle_stream(request);
-}
-
-void AdminServer::close_stream()
-{
-    stream_.request_close();
-    std::shared_ptr<SseWakeTarget> wake_target;
-    {
-        std::lock_guard<std::mutex> lock(sse_wake_mutex_);
-        wake_target = sse_wake_target_;
-    }
-    if (wake_target) wake_target->wake();
-}
-
 void AdminServer::stop_servers()
 {
-    stopping_.store(true);
-    close_stream();
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(sse_wake_mutex_);
-            if (!sse_wake_target_) break;
-        }
-        vTaskDelay(1);
-    }
-    if (sse_server_) {
-        httpd_ssl_stop(sse_server_);
-        sse_server_ = nullptr;
-    }
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+    sse_transport_.stop();
+#endif
     if (server_) {
         httpd_ssl_stop(server_);
         server_ = nullptr;
     }
-}
-
-esp_err_t AdminServer::handle_stream(httpd_req_t* request)
-{
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(request, "X-Content-Type-Options", "nosniff");
-    httpd_resp_set_hdr(request, "X-Frame-Options", "DENY");
-    httpd_resp_set_hdr(request, "Referrer-Policy", "no-referrer");
-    if (!header(request, "Cookie").empty() || !header(request, "X-CSRF-Token").empty())
-        return json_response(request, "400 Bad Request", "{\"error\":\"Hub routes do not accept session credentials\"}");
-    uint32_t generation = 0;
-    const HubAuthResult access = hub_auth_.authorize_bearer(header(request, "Authorization"), now_ms(), &generation);
-    if (access != HubAuthResult::Ok) {
-        publish(AuditType::Authentication, AuditResultCode::Rejected, AuditSource::Hub);
-        if (access == HubAuthResult::RateLimited) {
-            httpd_resp_set_hdr(request, "Retry-After", "60");
-            return json_response(request, "429 Too Many Requests", "{\"error\":\"Too many token attempts\"}");
-        }
-        return json_response(request, access == HubAuthResult::Malformed ? "400 Bad Request" : "401 Unauthorized", "{\"error\":\"Invalid Bearer token\"}");
-    }
-    AuditCursor cursor;
-    if (!parse_event_cursor(header(request, "Last-Event-ID"), &cursor))
-        return json_response(request, "400 Bad Request", "{\"error\":\"Invalid Last-Event-ID\"}");
-    if (stopping_.load() || !sse_server_)
-        return json_response(request, "503 Service Unavailable", "{\"error\":\"Event stream unavailable\"}");
-    uint32_t confirmed_generation = 0;
-    if (hub_auth_.authorize_bearer(header(request, "Authorization"), now_ms(), &confirmed_generation) != HubAuthResult::Ok ||
-        confirmed_generation != generation)
-        return json_response(request, "401 Unauthorized", "{\"error\":\"Invalid Bearer token\"}");
-    auto event_stream = std::make_shared<AuditEventStream>(audit_, 8);
-    auto wake_target = std::shared_ptr<SseWakeTarget>(new (std::nothrow) SseWakeTarget(generation));
-    if (!wake_target)
-        return json_response(request, "503 Service Unavailable", "{\"error\":\"Event stream unavailable\"}");
-    event_stream->set_ready_callback([wake_target] { wake_target->wake(); });
-    auto session = std::make_shared<SseSession>(event_stream, generation, now_ms());
-    const EventStreamResult result = stream_.admit(session, cursor);
-    if (result != EventStreamResult::Ok) {
-        event_stream->set_ready_callback({});
-        event_stream->close();
-        const char* status = result == EventStreamResult::Busy || result == EventStreamResult::Reset ? "409 Conflict" : "503 Service Unavailable";
-        return json_response(request, status, "{\"error\":\"Event cursor requires reset or stream is busy\"}");
-    }
-    wake_target->handler.store(xTaskGetCurrentTaskHandle());
-    {
-        std::lock_guard<std::mutex> lock(sse_wake_mutex_);
-        if (!stopping_.load()) sse_wake_target_ = wake_target;
-    }
-    httpd_resp_set_type(request, "text/event-stream");
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    session->attach(std::make_shared<HttpSseTransport>(request));
-    while (!stopping_.load() && !session->completed()) {
-        if (session->process([this] { return hub_auth_.generation(); }, now_ms())) continue;
-        if (!session->completed()) ulTaskNotifyTake(pdTRUE, kSseSenderWakePeriod);
-    }
-    esp_err_t terminal_result = ESP_OK;
-    if (!session->write_failed()) terminal_result = httpd_resp_send_chunk(request, nullptr, 0);
-    event_stream->close();
-    event_stream->set_ready_callback({});
-    wake_target->handler.store(nullptr);
-    {
-        std::lock_guard<std::mutex> lock(sse_wake_mutex_);
-        if (sse_wake_target_ == wake_target) sse_wake_target_.reset();
-    }
-    stream_.release(session);
-    return session->write_failed() ? ESP_FAIL : terminal_result;
 }
 
 esp_err_t AdminServer::handle_ota_upload(httpd_req_t* request)
@@ -544,6 +427,12 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/users/delete") allowed = {"slot"};
         if (path == "/api/door-sensor") allowed = {"enabled", "contact"};
         if (path == "/api/gate-pulse") allowed = {"milliseconds"};
+        if (path == "/api/ntp") allowed = {"server"};
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+        if (path == "/api/mqtt") allowed = {"enabled", "host", "port", "username", "password", "topic_prefix"};
+        if (path == "/api/mqtt" && !valid_mqtt_utf8(body))
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
+#endif
         if (!parse_admin_json(header(request, "Content-Type"), body, allowed, &fields)) {
             return json_response(request, "400 Bad Request", "{\"error\":\"Expected a JSON object with known string fields\"}");
         }
@@ -551,13 +440,17 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
     if (path == "/api/hub/token") {
         if (request->method == HTTP_DELETE) {
             const HubAuthResult result = hub_auth_.revoke();
-            if (result == HubAuthResult::Ok) close_stream();
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+            if (result == HubAuthResult::Ok) sse_transport_.close();
+#endif
             publish(AuditType::Authentication, result == HubAuthResult::Ok ? AuditResultCode::Accepted : AuditResultCode::Failed);
             return json_response(request, result == HubAuthResult::Ok ? "200 OK" : "503 Service Unavailable", "{\"ok\":true}");
         }
         std::string token;
         const HubAuthResult result = hub_auth_.create_or_rotate(&token);
-        if (result == HubAuthResult::Ok) close_stream();
+#if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
+        if (result == HubAuthResult::Ok) sse_transport_.close();
+#endif
         publish(AuditType::Authentication, result == HubAuthResult::Ok ? AuditResultCode::Accepted : AuditResultCode::Failed);
         return result == HubAuthResult::Ok ? json_response(request, "200 OK", "{\"token\":" + json_quote(token) + ",\"api_version\":1}") :
             json_response(request, "503 Service Unavailable", "{\"error\":\"Hub token storage unavailable\"}");
@@ -679,6 +572,64 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             ",\"pending_verification\":" + (ota_boot_guard_pending() ? "true}" : "false}"));
     }
     if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_, audit_));
+    if (path == "/api/ntp" && request->method == HTTP_GET) {
+        std::string server;
+        const StoreResult result = config_.load_ntp_server(&server);
+        if (result != StoreResult::Ok && result != StoreResult::NotFound)
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
+        return json_response(request, "200 OK", "{\"server\":" + json_quote(server) + "}");
+    }
+    if (path == "/api/ntp") {
+        if (settings_restart_.busy())
+            return json_response(request, "409 Conflict", "{\"error\":\"NTP settings reboot is pending\"}");
+        if (!settings_restart_.reserve())
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
+        if (!valid_ntp_server(fields["server"])) {
+            settings_restart_.cancel();
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid NTP server\"}");
+        }
+        if (config_.save_ntp_server(fields["server"]) != StoreResult::Ok) {
+            settings_restart_.cancel();
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
+        }
+        settings_restart_.finalize();
+        const esp_err_t response = json_response(request, "202 Accepted", "{\"reboot_required\":true}");
+        settings_restart_.response_finished();
+        return response;
+    }
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    if (path == "/api/mqtt" && request->method == HTTP_GET) {
+        const auto view = redact_mqtt_settings(mqtt_settings_.active_settings());
+        const auto status = mqtt_status_ ? mqtt_status_() : MqttRuntimeStatus{};
+        return json_response(request, "200 OK", std::string("{\"enabled\":") + (view.enabled ? "true" : "false") +
+                              ",\"host\":" + json_quote(view.host) + ",\"port\":" + std::to_string(view.port) +
+                              ",\"username\":" + json_quote(view.username) + ",\"password_configured\":" +
+                              (view.password_configured ? "true" : "false") + ",\"topic_prefix\":" + json_quote(view.topic_prefix) +
+                              ",\"configured\":" + (status.configured ? "true" : "false") + ",\"connected\":" +
+                              (status.connected ? "true" : "false") + ",\"last_error\":" + json_quote(status.last_error) +
+                              ",\"reconnect_count\":" + std::to_string(status.reconnect_count) + ",\"delivery_errors\":" +
+                              std::to_string(status.delivery_errors) + ",\"dropped\":" + std::to_string(status.dropped) + "}");
+    }
+    if (path == "/api/mqtt") {
+        uint32_t port = 0;
+        if ((fields["enabled"] != "true" && fields["enabled"] != "false") || !parse_unsigned(fields["port"], UINT16_MAX, &port) || !port)
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
+        MqttSettingsUpdate update{fields["enabled"] == "true", fields["host"], static_cast<uint16_t>(port), fields["username"],
+                                  {}, fields["topic_prefix"]};
+        const auto password = fields.find("password");
+        if (password != fields.end()) update.password = password->second;
+        const auto result = mqtt_settings_.update(update);
+        if (result == MqttSettingsUpdateResult::Invalid)
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
+        if (result == MqttSettingsUpdateResult::Busy)
+            return json_response(request, "409 Conflict", "{\"error\":\"MQTT settings reboot is pending\"}");
+        if (result == MqttSettingsUpdateResult::RestartUnavailable || result == MqttSettingsUpdateResult::PersistenceFailed)
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"MQTT settings unavailable\"}");
+        const esp_err_t response = json_response(request, "202 Accepted", "{\"reboot_required\":true}");
+        mqtt_settings_.response_finished();
+        return response;
+    }
+#endif
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
     if (path == "/api/gate-pulse" && request->method == HTTP_GET)
         return json_response(request, "200 OK", fingerprints_.gate_pulse_json());

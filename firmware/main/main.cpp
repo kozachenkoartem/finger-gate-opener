@@ -10,6 +10,10 @@
 #include "gate_actuator.hpp"
 #include "door_sensor.hpp"
 #include "config_store.hpp"
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+#include "mqtt_settings.hpp"
+#include "mqtt_transport.hpp"
+#endif
 #include "audit_events.hpp"
 #include "audit_store.hpp"
 #include "audit_system_event.hpp"
@@ -26,6 +30,8 @@
 #include "ota_restart_safety.hpp"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
+
+#include <memory>
 
 namespace {
 
@@ -193,6 +199,17 @@ extern "C" void app_main()
         fg::ota_boot_guard_fail();
     } else fg::ota_boot_guard_ready(fg::OtaBootHealth::kAudit);
     static fg::ConfigStore config(storage);
+    std::string ntp_server;
+    const fg::StoreResult ntp_result = config.load_ntp_server(&ntp_server);
+    if (ntp_result != fg::StoreResult::Ok && ntp_result != fg::StoreResult::NotFound)
+        ESP_LOGW(kLogTag, "NTP setting unavailable; using default NTP server");
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    fg::MqttSettings loaded_mqtt;
+    const fg::StoreResult mqtt_result = config.load_mqtt(&loaded_mqtt);
+    if (mqtt_result != fg::StoreResult::Ok && mqtt_result != fg::StoreResult::NotFound)
+        ESP_LOGW(kLogTag, "MQTT settings unavailable; MQTT is disabled until a valid reboot");
+    const fg::MqttSettings active_mqtt = loaded_mqtt;
+#endif
     static fg::DoorSensor door_sensor(audit, config);
     door_sensor.start();
     static fg::HubCommandLedger hub_ledger(storage);
@@ -204,10 +221,23 @@ extern "C" void app_main()
     if (!fingerprint_task.start() || !safe_outputs) fg::ota_boot_guard_fail();
     static fg::Provisioning provisioning(storage, network_notification, &fingerprint_task);
     const esp_err_t network_result = provisioning.start();
-    if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    static device_mqtt::EspMqttPort mqtt_port;
+    static device_mqtt::Client mqtt_client(mqtt_port);
+    static device_mqtt::EspMqttWorker mqtt_worker;
+    static auto mqtt_transport = std::make_shared<fg::MqttTransport>(mqtt_client, active_mqtt);
+    if (!mqtt_worker.start(mqtt_client) || !mqtt_transport->start(audit))
+        ESP_LOGW(kLogTag, "MQTT client unavailable; it will remain disabled until the next boot");
+#endif
+    if (!time_service.start(ntp_server)) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {
         fg::ota_boot_guard_ready(fg::OtaBootHealth::kNetwork);
-        static fg::AdminServer admin(storage, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+        static fg::AdminServer admin(storage, config, active_mqtt, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger,
+                                     time_service, [&] { return mqtt_transport->status(); });
+#else
+        static fg::AdminServer admin(storage, config, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
+#endif
         admin.start();
     } else {
         fg::ota_boot_guard_fail();
@@ -219,6 +249,9 @@ extern "C" void app_main()
     event_journal::NetworkTransitions network_events(kNetworkSettleMs, kNetworkEventIntervalMs);
     while (true) {
         if (network_result == ESP_OK) provisioning.poll();
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+        mqtt_transport->poll();
+#endif
         const auto now = static_cast<uint64_t>(esp_timer_get_time() / 1000);
         if (audit_ready && network_result == ESP_OK && now >= next_network_observation) {
             const auto state = provisioning.snapshot().status;

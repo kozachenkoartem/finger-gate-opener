@@ -231,8 +231,8 @@ void test_stream_retirement_during_batch_stops_subsequent_frames()
 
 void test_embedded_handler_avoids_async_request_lifecycle()
 {
-    std::ifstream file(FG_HTTP_SERVER_SOURCE);
-    require(file.good(), "read embedded HTTP server source");
+    std::ifstream file(FG_SSE_ADAPTER_SOURCE);
+    require(file.good(), "read SSE transport adapter source");
     const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
     require(source.find("httpd_req_async_handler_begin") == std::string::npos,
@@ -243,17 +243,11 @@ void test_embedded_handler_avoids_async_request_lifecycle()
             "SSE handler must not close a reused HTTPD socket by descriptor");
     require(source.find("constexpr uint16_t kSsePort = 8443;") != std::string::npos,
             "dedicated SSE listener remains fixed at port 8443");
-    require(source.find("sse_config.port_secure = kSsePort;") != std::string::npos,
+    require(source.find("config.port_secure = kSsePort;") != std::string::npos,
             "dedicated SSE listener uses the fixed SSE port");
-    require(source.find("const httpd_uri_t route = {.uri = \"/api/v1/events/stream\", .method = HTTP_GET, .handler = stream_handler, .user_ctx = this};\n"
-                        "        if (httpd_register_uri_handler(sse_server_, &route)") != std::string::npos,
+    require(source.find("const httpd_uri_t route = {.uri = \"/api/v1/events/stream\", .method = HTTP_GET, .handler = handler, .user_ctx = this};\n"
+                         "    if (httpd_register_uri_handler(server_, &route)") != std::string::npos,
             "GET SSE stream route registers on the dedicated listener");
-    const size_t admin_routes = source.find("for (const Route route : {Route{\"/\", HTTP_GET}");
-    const size_t sse_config = source.find("httpd_ssl_config_t sse_config");
-    require(admin_routes != std::string::npos && sse_config != std::string::npos && admin_routes < sse_config,
-            "locate port-443 route registration before dedicated SSE configuration");
-    require(source.substr(admin_routes, sse_config - admin_routes).find("/api/v1/events/stream") == std::string::npos,
-            "port-443 route registration excludes the SSE stream");
     require(source.find("confirmed_generation != generation") != std::string::npos,
             "token rotation between authorization and stream admission is rejected");
     require(source.find("[wake_target] { wake_target->wake(); }") != std::string::npos,

@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 
 #include "config_store.hpp"
 #include "network_settings_adapter.hpp"
@@ -216,6 +217,49 @@ void test_gate_pulse_configuration_round_trip_and_fallback()
             "corrupt pulse setting falls back to the default");
 }
 
+void test_ntp_server_configuration_round_trip_and_validation()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore config(storage);
+    std::string server;
+    require(config.load_ntp_server(&server) == fg::StoreResult::NotFound && server == "pool.ntp.org",
+            "missing NTP setting uses the default server");
+    require(config.save_ntp_server("time.example") == fg::StoreResult::Ok, "hostname NTP setting persists");
+    require(fg::ConfigStore(storage).load_ntp_server(&server) == fg::StoreResult::Ok && server == "time.example",
+            "persisted NTP setting is loaded at startup");
+    for (const auto& value : {std::pair{"192.0.2.1", true}, std::pair{"192.000.2.1", true},
+                               std::pair{"2001:db8::1", true},
+                               std::pair{"::ffff:192.0.2.1", true}, std::pair{"1:2:3:4:5:6:7:8:", false},
+                               std::pair{"::1:", false}, std::pair{"1:2:3:4:5:6:7::8", false},
+                               std::pair{"192.0.2.1::", false}, std::pair{"::ffff:192.000.2.1", false}})
+        require(config.save_ntp_server(value.first) == (value.second ? fg::StoreResult::Ok : fg::StoreResult::Corrupt),
+                "IPv6 NTP server matches the validation table");
+    require(config.save_ntp_server("time.example\n") == fg::StoreResult::Corrupt,
+            "NTP control characters are rejected");
+    require(config.save_ntp_server("-time.example") == fg::StoreResult::Corrupt &&
+                config.save_ntp_server("time..example") == fg::StoreResult::Corrupt &&
+                config.save_ntp_server("999.0.2.1") == fg::StoreResult::Corrupt,
+            "malformed hostname and IP NTP servers are rejected");
+    require(config.save_ntp_server(std::string(254, 'a')) == fg::StoreResult::Corrupt,
+            "overlong NTP server is rejected");
+    const std::string invalid_embedded_ipv4 = "::ffff:192.000.2.1";
+    std::vector<uint8_t> invalid_record{1, static_cast<uint8_t>(invalid_embedded_ipv4.size())};
+    invalid_record.insert(invalid_record.end(), invalid_embedded_ipv4.begin(), invalid_embedded_ipv4.end());
+    storage.put("ntp_server", invalid_record);
+    require(config.load_ntp_server(&server) == fg::StoreResult::Corrupt,
+            "invalid persisted embedded IPv4 NTP setting is rejected at startup");
+}
+
+void test_ntp_server_requires_acknowledged_write()
+{
+    FaultStore storage;
+    fg::ConfigStore config(storage);
+    storage.failed_put = "ntp_server";
+    storage.persist_failure = true;
+    require(config.save_ntp_server("time.example") == fg::StoreResult::Failed,
+            "matching readback after an NTP write failure is not accepted");
+}
+
 }
 
 int main()
@@ -229,5 +273,7 @@ int main()
     test_network_settings_adapter_preserves_legacy_guard();
     test_door_sensor_configuration_round_trip_and_failures();
     test_gate_pulse_configuration_round_trip_and_fallback();
+    test_ntp_server_configuration_round_trip_and_validation();
+    test_ntp_server_requires_acknowledged_write();
     return EXIT_SUCCESS;
 }
