@@ -51,7 +51,7 @@ const char* hub_command_state_name(HubCommandState state)
 constexpr char kLogTag[] = "admin_https";
 constexpr size_t kMaxHeader = 1024;
 constexpr uint32_t kServerStartupStack = 12288;
-constexpr size_t kAdminRouteLimit = 35;
+constexpr size_t kAdminRouteLimit = 37;
 constexpr uint16_t kAdminControlPort = 32768;
 constexpr uint64_t kOtaTotalTimeoutMs = 300000;
 constexpr uint64_t kOtaIdleTimeoutMs = 10000;
@@ -267,7 +267,8 @@ esp_err_t AdminServer::initialize()
     ESP_RETURN_ON_ERROR(httpd_ssl_start(&server_, &config), kLogTag, "TLS server start failed");
     struct Route { const char* uri; httpd_method_t method; };
     for (const Route route : {Route{"/", HTTP_GET}, {"/device/style.css", HTTP_GET}, {"/device/extension.js", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
-                            {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
+                             {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
+                             {"/api/ntp", HTTP_GET}, {"/api/ntp", HTTP_POST},
                             {"/api/wifi", HTTP_POST}, {"/api/acknowledge", HTTP_POST},
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
                             {"/api/enrollment/cancel", HTTP_POST}, {"/api/users/rename", HTTP_POST},
@@ -416,6 +417,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/users/delete") allowed = {"slot"};
         if (path == "/api/door-sensor") allowed = {"enabled", "contact"};
         if (path == "/api/gate-pulse") allowed = {"milliseconds"};
+        if (path == "/api/ntp") allowed = {"server"};
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
         if (path == "/api/mqtt") allowed = {"enabled", "host", "port", "username", "password", "topic_prefix"};
 #endif
@@ -558,6 +560,32 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             ",\"pending_verification\":" + (ota_boot_guard_pending() ? "true}" : "false}"));
     }
     if (path == "/api/status") return json_response(request, "200 OK", device_status_json(provisioning_, door_sensor_, time_service_, audit_));
+    if (path == "/api/ntp" && request->method == HTTP_GET) {
+        std::string server;
+        const StoreResult result = config_.load_ntp_server(&server);
+        if (result != StoreResult::Ok && result != StoreResult::NotFound)
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
+        return json_response(request, "200 OK", "{\"server\":" + json_quote(server) + "}");
+    }
+    if (path == "/api/ntp") {
+        if (ntp_restart_pending_)
+            return json_response(request, "409 Conflict", "{\"error\":\"NTP settings reboot is pending\"}");
+        if (!ntp_restart_.reserve())
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
+        if (!valid_ntp_server(fields["server"])) {
+            ntp_restart_.cancel();
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid NTP server\"}");
+        }
+        if (config_.save_ntp_server(fields["server"]) != StoreResult::Ok) {
+            ntp_restart_.cancel();
+            return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
+        }
+        ntp_restart_pending_ = true;
+        ntp_restart_.finalize();
+        const esp_err_t response = json_response(request, "202 Accepted", "{\"reboot_required\":true}");
+        ntp_restart_.response_finished();
+        return response;
+    }
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     if (path == "/api/mqtt" && request->method == HTTP_GET) {
         const auto view = redact_mqtt_settings(mqtt_settings_.active_settings());

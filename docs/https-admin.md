@@ -47,6 +47,8 @@
 | `POST /api/password` | JSON `new_password`; завершает все сессии |
 | `POST /api/logout` | JSON `{}`; завершает текущую сессию |
 | `GET /api/status` | Статус устройства и адреса без секретов |
+| `GET /api/ntp` | Сохранённый NTP server |
+| `POST /api/ntp` | JSON `server`; сохраняет NTP server и возвращает `reboot_required` |
 | `POST /api/wifi` | JSON `ssid`, `password`; в первоначальном или recovery AP |
 | `POST /api/acknowledge` | JSON `{}`; закрывает AP после отправки ответа |
 | `POST /api/network/recovery` | JSON `{}`; временный AP для смены сети |
@@ -194,6 +196,9 @@ AP закрыт, HTTPS STA остаётся доступен. Отдельно �
 доступ, cooldown, debounce и реле от синхронизации не зависят. Полный контракт
 событий, UTC и стендовая процедура приведены в
 [`hub-api.md`](hub-api.md) и [`relay-door-sensor.md`](relay-door-sensor.md).
+NTP server по умолчанию `pool.ntp.org`; допускаются hostname или IP длиной до
+253 ASCII-символов. Изменение в разделе устройства сохраняется, но применяется
+только после безопасной перезагрузки и не меняет действующий SNTP service.
 
 ## Host-тесты
 

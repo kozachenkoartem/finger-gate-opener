@@ -14,10 +14,10 @@ device_time::TimeState& TimeService::state() const
 #endif
 }
 
-bool TimeService::start()
+bool TimeService::start(const std::string& server)
 {
 #ifdef ESP_PLATFORM
-    return device_time::SntpService::instance().start();
+    return device_time::SntpService::instance().start(server.c_str());
 #else
     state().mark_setup_failed();
     return false;

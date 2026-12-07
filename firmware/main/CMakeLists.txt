@@ -1,7 +1,7 @@
 set(FG_TRANSPORT_SRCS)
 set(FG_TRANSPORT_REQUIRES)
 if(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    list(APPEND FG_TRANSPORT_SRCS "mqtt_settings.cpp" "mqtt_settings_restart.cpp" "mqtt_transport.cpp")
+    list(APPEND FG_TRANSPORT_SRCS "mqtt_settings.cpp" "mqtt_transport.cpp")
     list(APPEND FG_TRANSPORT_REQUIRES mqtt device_mqtt)
 elseif(CONFIG_FG_EVENT_TRANSPORT_SSE)
     list(APPEND FG_TRANSPORT_SRCS "sse_session_state.cpp" "sse_transport_adapter.cpp")
@@ -17,7 +17,8 @@ idf_component_register(SRCS "main.cpp"
                                "ota_recovery.cpp"
                                "ota_boot_guard.cpp"
                                "ota_restart_safety.cpp"
-                               "ota_restart_coordinator.cpp"
+                                "ota_restart_coordinator.cpp"
+                                "mqtt_settings_restart.cpp"
                                "ota_target_esp.cpp"
                              "auth.cpp"
                               "hub_auth.cpp"

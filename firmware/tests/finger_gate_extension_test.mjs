@@ -16,15 +16,21 @@ class Element {
     nodes.get('fgPulse').elements.milliseconds = new Element('milliseconds');
     nodes.get('fgDoor').elements.enabled = {checked:false};
     nodes.get('fgDoor').elements.contact = {value:'nc'};
+    nodes.get('fgNtp').elements.server = new Element('server');
   }
 }
 const document={getElementById:id=>nodes.get(id),createElement:tag=>new Element(tag),activeElement:null};
 const malicious='<img src=x onerror=alert(1)>';
 let door={ready:true,enabled:false,contact:'nc',state:'closed',command_boot_id:44,command_receipts:[],oldest_retained_command_id:0};
+let ntp={server:'pool.ntp.org'};
 let scheduled;
-const call=async(path)=>{
+const calls=[];
+const call=async(path,method,data)=>{
+  calls.push({path,method,data});
   if(path==='/api/fingerprints')return {ready:true,users:[{slot:1,name:malicious,role:'User',active:true}],quarantined:[],enrollment:{active:false}};
   if(path==='/api/status')return {door};
+  if(path==='/api/ntp'&&method==='GET')return ntp;
+  if(path==='/api/ntp'){ntp={server:data.server};return {reboot_required:true};}
   if(path==='/api/door-sensor')return {command_id:12,command_boot_id:44};
   if(path==='/api/hub/token')return {token:'test-token'};
   return {};
@@ -48,6 +54,11 @@ await scheduled();
 await new Promise(resolve=>setImmediate(resolve));
 assert.match(messages.at(-1),/Contact settings applied/);
 assert.match(nodes.get('fgDoorStatus').textContent,/sensor ready.*storage available/);
+assert.equal(nodes.get('fgNtp').elements.server.value,'pool.ntp.org','NTP form loads the saved server');
+nodes.get('fgNtp').elements.server.value='time.example';
+await nodes.get('fgNtp').onsubmit({preventDefault(){},target:nodes.get('fgNtp')});
+assert.equal(JSON.stringify(calls.at(-1)),JSON.stringify({path:'/api/ntp',method:'POST',data:{server:'time.example'}}),'NTP form submits the server');
+assert.match(messages.at(-1),/reboot required/i);
 await nodes.get('fgHubCreate').onclick();
 assert.equal(nodes.get('fgHubToken').value,'test-token');
 cleanup();

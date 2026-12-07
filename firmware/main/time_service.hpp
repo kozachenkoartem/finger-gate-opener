@@ -1,6 +1,6 @@
 #pragma once
 
-#include "device_time/time.hpp"
+#include "device_time/sntp.hpp"
 #include <string>
 
 namespace fg {
@@ -13,7 +13,7 @@ public:
 #ifndef ESP_PLATFORM
     explicit TimeService(const device_time::Clock& clock) : clock_(&clock) {}
 #endif
-    bool start();
+    bool start(const std::string& server = device_time::SntpService::kDefaultServer);
     TimeSnapshot snapshot() const;
     TimeSnapshot snapshot_at(uint64_t elapsed_ms, int64_t utc_ms) const;
     void mark_synchronized_at(uint64_t elapsed_ms, int64_t utc_ms);

@@ -11,6 +11,7 @@ namespace fg {
 struct MqttSettings;
 
 bool should_start_provisioning(StoreResult credentials_result);
+bool valid_ntp_server(const std::string& server);
 using device_network::valid_wifi_credentials;
 using device_network::valid_ap_password;
 
@@ -26,6 +27,8 @@ public:
     StoreResult load_door_sensor(DoorSensorConfig* config) const;
     StoreResult save_gate_pulse_ms(uint32_t milliseconds);
     StoreResult load_gate_pulse_ms(uint32_t* milliseconds) const;
+    StoreResult save_ntp_server(const std::string& server);
+    StoreResult load_ntp_server(std::string* server) const;
     StoreResult save_mqtt(const MqttSettings& settings);
     StoreResult load_mqtt(MqttSettings* settings) const;
 

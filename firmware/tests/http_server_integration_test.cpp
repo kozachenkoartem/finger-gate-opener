@@ -362,6 +362,9 @@ int main() {
             "shared stylesheet is accessible before login");
     auto missing = request(HTTP_GET, "/api/session");
     require(send(server, missing) == ESP_OK && missing.status == "401 Unauthorized", "no session rejected");
+    auto unauthenticated_ntp = request(HTTP_GET, "/api/ntp");
+    require(send(server, unauthenticated_ntp) == ESP_OK && unauthenticated_ntp.status == "401 Unauthorized",
+            "NTP settings require a session");
     auto private_events = request(HTTP_GET, "/api/device/events");
     require(send(server, private_events) == ESP_OK && private_events.status == "401 Unauthorized", "journal requires session");
 
@@ -416,6 +419,25 @@ int main() {
     require(send(server, login) == ESP_OK && login.status == "200 OK", "login after expiry");
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
+
+    auto ntp = request(HTTP_GET, "/api/ntp", {}, cookie);
+    require(send(server, ntp) == ESP_OK && ntp.status == "200 OK" && ntp.response == "{\"server\":\"pool.ntp.org\"}",
+            "NTP settings return the configured default server");
+    auto bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, "bad");
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "403 Forbidden", "NTP changes require CSRF");
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    bad_ntp.headers["Origin"] = "https://other.example";
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "403 Forbidden", "NTP changes require same origin");
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\\n\"}", cookie, csrf);
+    require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "400 Bad Request", "invalid NTP server is rejected");
+    notifications.clear();
+    auto ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    ntp_update.fail_send = true;
+    require(send(server, ntp_update) == ESP_FAIL && ntp_update.status == "202 Accepted" &&
+                ntp_update.response == "{\"reboot_required\":true}" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
+                                                        static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
+            "saved NTP settings use the response-aware safe restart admission");
 
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     notifications.clear();

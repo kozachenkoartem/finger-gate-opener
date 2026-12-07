@@ -216,6 +216,27 @@ void test_gate_pulse_configuration_round_trip_and_fallback()
             "corrupt pulse setting falls back to the default");
 }
 
+void test_ntp_server_configuration_round_trip_and_validation()
+{
+    fg::MemoryKeyValueStore storage;
+    fg::ConfigStore config(storage);
+    std::string server;
+    require(config.load_ntp_server(&server) == fg::StoreResult::NotFound && server == "pool.ntp.org",
+            "missing NTP setting uses the default server");
+    require(config.save_ntp_server("time.example") == fg::StoreResult::Ok, "hostname NTP setting persists");
+    require(fg::ConfigStore(storage).load_ntp_server(&server) == fg::StoreResult::Ok && server == "time.example",
+            "persisted NTP setting is loaded at startup");
+    require(config.save_ntp_server("192.0.2.1") == fg::StoreResult::Ok, "IP NTP setting persists");
+    require(config.save_ntp_server("time.example\n") == fg::StoreResult::Corrupt,
+            "NTP control characters are rejected");
+    require(config.save_ntp_server("-time.example") == fg::StoreResult::Corrupt &&
+                config.save_ntp_server("time..example") == fg::StoreResult::Corrupt &&
+                config.save_ntp_server("999.0.2.1") == fg::StoreResult::Corrupt,
+            "malformed hostname and IP NTP servers are rejected");
+    require(config.save_ntp_server(std::string(254, 'a')) == fg::StoreResult::Corrupt,
+            "overlong NTP server is rejected");
+}
+
 }
 
 int main()
@@ -229,5 +250,6 @@ int main()
     test_network_settings_adapter_preserves_legacy_guard();
     test_door_sensor_configuration_round_trip_and_failures();
     test_gate_pulse_configuration_round_trip_and_fallback();
+    test_ntp_server_configuration_round_trip_and_validation();
     return EXIT_SUCCESS;
 }

@@ -197,6 +197,10 @@ extern "C" void app_main()
         fg::ota_boot_guard_fail();
     } else fg::ota_boot_guard_ready(fg::OtaBootHealth::kAudit);
     static fg::ConfigStore config(storage);
+    std::string ntp_server;
+    const fg::StoreResult ntp_result = config.load_ntp_server(&ntp_server);
+    if (ntp_result != fg::StoreResult::Ok && ntp_result != fg::StoreResult::NotFound)
+        ESP_LOGW(kLogTag, "NTP setting unavailable; using default NTP server");
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     fg::MqttSettings active_mqtt;
     const fg::StoreResult mqtt_result = config.load_mqtt(&active_mqtt);
@@ -222,7 +226,7 @@ extern "C" void app_main()
     if (!mqtt_worker.start(mqtt_client) || !mqtt_transport.start())
         ESP_LOGW(kLogTag, "MQTT client unavailable; it will remain disabled until the next boot");
 #endif
-    if (!time_service.start()) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
+    if (!time_service.start(ntp_server)) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
     if (network_result == ESP_OK) {
         fg::ota_boot_guard_ready(fg::OtaBootHealth::kNetwork);
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
