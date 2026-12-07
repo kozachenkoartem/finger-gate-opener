@@ -74,8 +74,12 @@ never mutate the running MQTT client. A successful update returns `202` with
 the response completes. While that restart is pending, another MQTT or NTP
 settings update is rejected. Invalid or incomplete enabled configuration does
 not enable MQTT: an enabled configuration requires a nonempty valid broker
-host. A missing or corrupt stored MQTT record likewise leaves MQTT disabled
-until valid settings are saved and the device boots again.
+host. A missing stored record is normal first-setup state: MQTT stays disabled
+and a valid POST can create the record. A corrupt stored record also fails
+closed with MQTT disabled, but is different: POST cannot load a base record and
+returns `503 MQTT settings unavailable`, leaving the corrupt record unchanged.
+The current administrator API exposes no erase or repair operation for that
+record; do not treat a `503` as a successful configuration update.
 
 ## Topics And Delivery
 
@@ -84,13 +88,16 @@ For prefix `site/gate`, the client publishes:
 | Topic | Retained | Payload | Meaning |
 | --- | --- | --- | --- |
 | `site/gate/availability` | Yes, QoS 1 | `online` | Published after connection. The broker's retained LWT payload is `offline`. |
-| `site/gate/state` | Yes, QoS 1 | `{"connected":true|false,"dropped":<number>}` | Current client connection state and cumulative local admission drops. It is refreshed after connection changes. |
+| `site/gate/state` | Yes, QoS 1 | `{"connected":true|false,"dropped":<number>}` | Last successfully delivered client-state snapshot and cumulative local admission drops. It is refreshed after connection changes. |
 | `site/gate/event` | No, QoS 1 | Audit-event JSON | A persisted audit record. |
 
 The retained availability and state snapshots may be re-published after a
 reconnect or failed delivery. Event records are also replayed from the retained
 audit journal when MQTT starts or the journal stream is replaced. Consumers
-must treat both retained snapshots and event IDs as repeatable input.
+must treat both retained snapshots and event IDs as repeatable input. A retained
+`state` payload with `connected:true` can remain after the device goes offline;
+use the retained `availability` LWT (`offline`) as the authoritative broker-side
+availability signal.
 
 Each event is a single JSON object. It uses the persisted opaque cursor `id`
 and the public semantic names `event`, `type`, `result`, and `source`. The
