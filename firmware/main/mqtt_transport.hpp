@@ -25,7 +25,8 @@ public:
     MqttRuntimeStatus status() const;
 
 private:
-    bool subscribe();
+    bool subscribe_at_tail();
+    bool subscribe_from_start();
     void update_retained_state(bool connected);
     void flush_retained();
     void publish_event(const AuditRecord& record);

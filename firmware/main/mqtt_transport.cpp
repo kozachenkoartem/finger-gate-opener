@@ -27,7 +27,7 @@ MqttTransport::MqttTransport(device_mqtt::Client& client, MqttSettings settings)
 bool MqttTransport::start(AuditPublisher& publisher)
 {
     publisher_ = &publisher;
-    if (!settings_.enabled) return subscribe();
+    if (!settings_.enabled) return subscribe_at_tail();
     const device_mqtt::Config config{settings_.host, settings_.port, settings_.username, settings_.password,
                                      "finger-gate", settings_.topic_prefix + "/availability", "offline", 16, 8, 30, 4096,
                                      device_mqtt::Transport::Tcp};
@@ -38,7 +38,7 @@ bool MqttTransport::start(AuditPublisher& publisher)
     availability_.pending = true;
     update_retained_state(false);
     flush_retained();
-    return subscribe();
+    return subscribe_at_tail();
 }
 
 void MqttTransport::enqueue(AuditCursor)
@@ -58,7 +58,7 @@ void MqttTransport::on_audit_stream_retired()
 
 void MqttTransport::poll()
 {
-    if (resubscribe_.exchange(false) && !subscribe()) resubscribe_.store(true);
+    if (resubscribe_.exchange(false) && !subscribe_from_start()) resubscribe_.store(true);
     if (!settings_.enabled) return;
     const auto diagnostics = client_.diagnostics();
     if (diagnostics.connection_generation != connection_generation_) {
@@ -76,10 +76,20 @@ void MqttTransport::poll()
     flush_retained();
 }
 
-bool MqttTransport::subscribe()
+bool MqttTransport::subscribe_at_tail()
 {
     if (!publisher_) return false;
     return publisher_->subscribe_current(shared_from_this()) == EventStreamResult::Ok;
+}
+
+bool MqttTransport::subscribe_from_start()
+{
+    if (!publisher_) return false;
+    AuditPage replay;
+    if (publisher_->subscribe_after(shared_from_this(), {}, &replay) != EventStreamResult::Ok) return false;
+    for (const auto& record : replay.events)
+        on_audit_record(record);
+    return true;
 }
 
 void MqttTransport::update_retained_state(bool connected)

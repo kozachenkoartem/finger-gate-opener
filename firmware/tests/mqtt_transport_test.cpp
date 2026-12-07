@@ -150,7 +150,7 @@ void test_queue_full_does_not_detach_the_journal_subscriber()
     require(final_event_seen, "post-recovery event reaches MQTT");
 }
 
-void test_journal_clear_resubscribes_from_current_tail()
+void test_journal_clear_recovers_records_persisted_before_resubscription()
 {
     MemoryAuditStorage storage;
     AuditStore store(storage);
@@ -166,10 +166,20 @@ void test_journal_clear_resubscribes_from_current_tail()
     client.run(2);
     require(journal.clear(), "clear journal");
     require(journal.append(access_record()), "append after clear");
+    AuditPage page;
+    require(store.read_after({}, AuditStore::kRecordCapacity, &page) == AuditResult::Ok && !page.events.empty(),
+            "read record persisted before resubscription");
+    const std::string recovered_id = "\"id\":\"" + std::to_string(page.events.back().id.epoch) + ":" +
+                                     std::to_string(page.events.back().id.sequence) + "\"";
     transport->poll();
     client.run(3);
+
+    bool recovered_event_seen = false;
+    for (const auto& request : port.published)
+        recovered_event_seen = recovered_event_seen || (request.topic == "site/gate/event" && request.payload.find(recovered_id) != std::string::npos);
+    require(recovered_event_seen, "record persisted before resubscription reaches MQTT");
+
     require(journal.append(access_record()), "append after resubscription");
-    AuditPage page;
     require(store.read_after({}, AuditStore::kRecordCapacity, &page) == AuditResult::Ok && !page.events.empty(),
             "read future record after resubscription");
     const std::string future_id = "\"id\":\"" + std::to_string(page.events.back().id.epoch) + ":" +
@@ -316,7 +326,7 @@ int main()
     test_persisted_event_is_published_as_non_retained_qos_one_envelope();
     test_boot_subscription_skips_history_and_delivers_future_records();
     test_queue_full_does_not_detach_the_journal_subscriber();
-    test_journal_clear_resubscribes_from_current_tail();
+    test_journal_clear_recovers_records_persisted_before_resubscription();
     test_reconnect_retries_coalesced_retained_state_after_delivery_pressure();
     test_transient_disconnect_still_republishes_current_retained_state();
     test_retained_state_retries_its_own_failed_publication_after_availability_delivers();
