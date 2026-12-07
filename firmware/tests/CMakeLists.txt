@@ -161,10 +161,10 @@ function(add_http_server_integration_test name transport)
         ../main/auth.cpp ../main/api_router.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp
         ../main/user_store.cpp ../main/finger_gate_model.cpp ../main/config_store.cpp ../main/ota_journal.cpp
         ../main/ota_target_esp.cpp ../main/ota_restart_coordinator.cpp ../main/ota_restart_safety.cpp
+        ../main/mqtt_settings.cpp
         ../main/mqtt_settings_restart.cpp
         "${DEVICE_OTA_DIR}/src/target_esp.cpp" $<TARGET_OBJECTS:http_host_support>)
     if(transport STREQUAL "MQTT")
-        list(APPEND sources ../main/mqtt_settings.cpp ../main/mqtt_settings_restart.cpp)
     elseif(transport STREQUAL "SSE")
         list(APPEND sources ../main/sse_session_state.cpp ../main/sse_transport_adapter.cpp)
     endif()

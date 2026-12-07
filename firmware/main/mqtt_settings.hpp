@@ -44,9 +44,24 @@ class MqttSettingsRestart {
 public:
     virtual ~MqttSettingsRestart() = default;
     virtual bool reserve() = 0;
+    virtual bool busy() const = 0;
     virtual void cancel() = 0;
     virtual void finalize() = 0;
     virtual void response_finished() = 0;
+};
+
+class SettingsRestartCoordinator final : public MqttSettingsRestart {
+public:
+    explicit SettingsRestartCoordinator(MqttSettingsRestart& restart) : restart_(restart) {}
+    bool reserve() override;
+    bool busy() const override { return reserved_; }
+    void cancel() override;
+    void finalize() override;
+    void response_finished() override;
+
+private:
+    MqttSettingsRestart& restart_;
+    bool reserved_ = false;
 };
 
 bool valid_mqtt_settings(const MqttSettings& settings);

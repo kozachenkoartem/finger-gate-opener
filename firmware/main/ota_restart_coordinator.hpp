@@ -12,6 +12,7 @@ void ota_restart_task(void*);
 class MqttSettingsRestartPort final : public MqttSettingsRestart {
 public:
     bool reserve() override;
+    bool busy() const override { return false; }
     void cancel() override;
     void finalize() override;
     void response_finished() override;

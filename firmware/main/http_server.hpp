@@ -58,10 +58,9 @@ private:
     HubAuth& hub_auth_;
     HubCommandLedger& hub_ledger_;
     TimeService& time_service_;
-    MqttSettingsRestartPort ntp_restart_;
-    bool ntp_restart_pending_ = false;
+    MqttSettingsRestartPort settings_restart_port_;
+    SettingsRestartCoordinator settings_restart_;
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    MqttSettingsRestartPort mqtt_restart_;
     MqttSettingsController mqtt_settings_;
 #endif
     AuthService auth_;

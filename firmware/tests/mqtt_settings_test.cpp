@@ -18,6 +18,7 @@ void require(bool condition, const char* message)
 class RestartCoordinator final : public fg::MqttSettingsRestart {
 public:
     bool reserve() override { ++reservations; return available; }
+    bool busy() const override { return false; }
     void cancel() override { ++cancellations; }
     void finalize() override { ++finalizations; }
     void response_finished() override { ++responses; }
@@ -194,6 +195,33 @@ void test_ambiguous_mqtt_write_cancels_restart_and_releases_admission()
             "failed write releases admission for a retry");
 }
 
+void test_shared_settings_restart_rejects_cross_route_reservations()
+{
+    TestStore storage;
+    fg::ConfigStore config(storage);
+    RestartCoordinator port;
+    fg::SettingsRestartCoordinator restart(port);
+    fg::MqttSettingsController mqtt(config, restart);
+
+    require(restart.reserve(), "NTP route reserves the shared restart admission");
+    require(mqtt.update(update()) == fg::MqttSettingsUpdateResult::Busy,
+            "MQTT route cannot allocate a second restart while NTP is reserved");
+    require(port.reservations == 1, "rejected MQTT route allocates no restart task");
+    restart.cancel();
+    require(mqtt.update(update()) == fg::MqttSettingsUpdateResult::RestartRequired,
+            "canceled NTP reservation releases admission for MQTT retry");
+    mqtt.response_finished();
+    require(restart.busy(), "response completion retains a committed settings reboot reservation");
+
+    RestartCoordinator second_port;
+    fg::SettingsRestartCoordinator second_restart(second_port);
+    fg::MqttSettingsController second_mqtt(config, second_restart);
+    require(second_mqtt.update(update("broker.two")) == fg::MqttSettingsUpdateResult::RestartRequired,
+            "MQTT route reserves the shared restart admission");
+    require(!second_restart.reserve(), "NTP route cannot allocate a second restart while MQTT is pending");
+    require(second_port.reservations == 1, "rejected NTP route allocates no restart task");
+}
+
 void test_corrupt_mqtt_record_never_enables_boot_snapshot()
 {
     TestStore valid_storage;
@@ -238,6 +266,7 @@ int main()
     test_invalid_broker_values_do_not_persist();
     test_restart_admission_and_persistence_failure_leave_active_snapshot_unchanged();
     test_ambiguous_mqtt_write_cancels_restart_and_releases_admission();
+    test_shared_settings_restart_rejects_cross_route_reservations();
     test_corrupt_mqtt_record_never_enables_boot_snapshot();
     return EXIT_SUCCESS;
 }

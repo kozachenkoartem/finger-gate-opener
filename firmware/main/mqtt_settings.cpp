@@ -45,12 +45,36 @@ MqttSettingsView redact_mqtt_settings(const MqttSettings& settings)
     return {settings.enabled, settings.host, settings.port, settings.username, {}, !settings.password.empty(), settings.topic_prefix};
 }
 
+bool SettingsRestartCoordinator::reserve()
+{
+    if (reserved_ || !restart_.reserve()) return false;
+    reserved_ = true;
+    return true;
+}
+
+void SettingsRestartCoordinator::cancel()
+{
+    if (!reserved_) return;
+    restart_.cancel();
+    reserved_ = false;
+}
+
+void SettingsRestartCoordinator::finalize()
+{
+    if (reserved_) restart_.finalize();
+}
+
+void SettingsRestartCoordinator::response_finished()
+{
+    if (reserved_) restart_.response_finished();
+}
+
 MqttSettingsController::MqttSettingsController(ConfigStore& store, MqttSettingsRestart& restart, MqttSettings active)
     : store_(store), restart_(restart), active_(std::move(active)) {}
 
 MqttSettingsUpdateResult MqttSettingsController::update(const MqttSettingsUpdate& update)
 {
-    if (restart_pending_) return MqttSettingsUpdateResult::Busy;
+    if (restart_pending_ || restart_.busy()) return MqttSettingsUpdateResult::Busy;
     if (!restart_.reserve()) return MqttSettingsUpdateResult::RestartUnavailable;
 
     MqttSettings candidate;

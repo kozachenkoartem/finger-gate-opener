@@ -1,6 +1,7 @@
 #include "config_store.hpp"
 #include "mqtt_settings.hpp"
 
+#include <algorithm>
 #include <cctype>
 
 namespace fg {
@@ -93,30 +94,33 @@ bool valid_ipv4(const std::string& server)
 
 bool valid_ipv6(const std::string& server)
 {
-    size_t offset = 0;
-    bool compressed = false;
-    if (server.front() == ':') {
-        if (server.size() < 2 || server[1] != ':') return false;
-        compressed = true;
-        offset = 2;
-    }
-    unsigned groups = 0;
-    while (offset < server.size()) {
-        const size_t end = server.find(':', offset);
-        const size_t length = (end == std::string::npos ? server.size() : end) - offset;
-        if (!length) {
-            if (compressed) return false;
-            compressed = true;
-        } else {
-            if (length > 4) return false;
-            for (size_t index = offset; index < offset + length; ++index)
-                if (!std::isxdigit(static_cast<unsigned char>(server[index]))) return false;
-            ++groups;
+    const size_t compression = server.find("::");
+    if (compression != std::string::npos && server.find("::", compression + 2) != std::string::npos) return false;
+    const auto parse_side = [&](size_t offset, size_t limit, bool allow_ipv4, unsigned* groups) {
+        while (offset < limit) {
+            const size_t end = std::min(server.find(':', offset), limit);
+            const size_t length = end - offset;
+            if (!length) return false;
+            const size_t dot = server.find('.', offset);
+            if (dot < end) {
+                if (!allow_ipv4 || end != limit || !valid_ipv4(server.substr(offset, length))) return false;
+                *groups += 2;
+            } else {
+                if (length > 4) return false;
+                for (size_t index = offset; index < end; ++index)
+                    if (!std::isxdigit(static_cast<unsigned char>(server[index]))) return false;
+                ++*groups;
+            }
+            offset = end + 1;
         }
-        if (end == std::string::npos) break;
-        offset = end + 1;
-    }
-    return groups <= 8 && (compressed ? groups < 8 : groups == 8);
+        return true;
+    };
+    unsigned groups = 0;
+    if (compression == std::string::npos)
+        return server.front() != ':' && server.back() != ':' && parse_side(0, server.size(), true, &groups) && groups == 8;
+    if (server.back() == ':' && compression + 2 != server.size()) return false;
+    return parse_side(0, compression, false, &groups) &&
+           parse_side(compression + 2, server.size(), true, &groups) && groups < 8;
 }
 
 }
@@ -195,7 +199,7 @@ StoreResult ConfigStore::save_ntp_server(const std::string& server)
     if (!valid_ntp_server(server)) return StoreResult::Corrupt;
     std::vector<uint8_t> bytes{kNtpServerVersion};
     if (!append_string(&bytes, server)) return StoreResult::Corrupt;
-    return confirmed_put(storage_, kNtpServerKey, bytes) ? StoreResult::Ok : StoreResult::Failed;
+    return storage_.put(kNtpServerKey, bytes) == StoreResult::Ok ? StoreResult::Ok : StoreResult::Failed;
 }
 
 StoreResult ConfigStore::load_ntp_server(std::string* server) const

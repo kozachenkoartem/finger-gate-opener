@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 
 #include "config_store.hpp"
 #include "network_settings_adapter.hpp"
@@ -226,7 +227,12 @@ void test_ntp_server_configuration_round_trip_and_validation()
     require(config.save_ntp_server("time.example") == fg::StoreResult::Ok, "hostname NTP setting persists");
     require(fg::ConfigStore(storage).load_ntp_server(&server) == fg::StoreResult::Ok && server == "time.example",
             "persisted NTP setting is loaded at startup");
-    require(config.save_ntp_server("192.0.2.1") == fg::StoreResult::Ok, "IP NTP setting persists");
+    for (const auto& value : {std::pair{"192.0.2.1", true}, std::pair{"2001:db8::1", true},
+                              std::pair{"::ffff:192.0.2.1", true}, std::pair{"1:2:3:4:5:6:7:8:", false},
+                              std::pair{"::1:", false}, std::pair{"1:2:3:4:5:6:7::8", false},
+                              std::pair{"192.0.2.1::", false}})
+        require(config.save_ntp_server(value.first) == (value.second ? fg::StoreResult::Ok : fg::StoreResult::Corrupt),
+                "IPv6 NTP server matches the validation table");
     require(config.save_ntp_server("time.example\n") == fg::StoreResult::Corrupt,
             "NTP control characters are rejected");
     require(config.save_ntp_server("-time.example") == fg::StoreResult::Corrupt &&
@@ -235,6 +241,19 @@ void test_ntp_server_configuration_round_trip_and_validation()
             "malformed hostname and IP NTP servers are rejected");
     require(config.save_ntp_server(std::string(254, 'a')) == fg::StoreResult::Corrupt,
             "overlong NTP server is rejected");
+    storage.put("ntp_server", {1, 4, ':', ':', '1', ':'});
+    require(config.load_ntp_server(&server) == fg::StoreResult::Corrupt,
+            "invalid persisted IPv6 NTP setting is rejected at startup");
+}
+
+void test_ntp_server_requires_acknowledged_write()
+{
+    FaultStore storage;
+    fg::ConfigStore config(storage);
+    storage.failed_put = "ntp_server";
+    storage.persist_failure = true;
+    require(config.save_ntp_server("time.example") == fg::StoreResult::Failed,
+            "matching readback after an NTP write failure is not accepted");
 }
 
 }
@@ -251,5 +270,6 @@ int main()
     test_door_sensor_configuration_round_trip_and_failures();
     test_gate_pulse_configuration_round_trip_and_fallback();
     test_ntp_server_configuration_round_trip_and_validation();
+    test_ntp_server_requires_acknowledged_write();
     return EXIT_SUCCESS;
 }

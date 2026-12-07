@@ -29,6 +29,7 @@ bool fail_task = false, fail_flash_write = false;
 uint32_t image_length = 2;
 unsigned aborts = 0, selections = 0;
 unsigned restart_count = 0, shutdown_attempts = 0, delay_count = 0, drain_delays = 0, cancelled_tasks = 0;
+unsigned settings_restart_tasks = 0;
 uint32_t pending_notification = 0;
 uint32_t random_counter = 42;
 std::vector<std::string> trace;
@@ -93,8 +94,9 @@ esp_err_t mdns_instance_name_set(const char*) { return ESP_OK; }
 esp_err_t mdns_service_add(const char*, const char*, const char*, int, void*, size_t) { return ESP_OK; }
 const char* esp_err_to_name(int) { return "error"; }
 int64_t esp_timer_get_time() { return clock_ms * 1000; }
-int xTaskCreate(void (*fn)(void*), const char*, unsigned, void* ctx, UBaseType_t, TaskHandle_t* out) {
+int xTaskCreate(void (*fn)(void*), const char* name, unsigned, void* ctx, UBaseType_t, TaskHandle_t* out) {
     if (fail_task) return 0;
+    if (std::strcmp(name, "mqtt_restart") == 0) ++settings_restart_tasks;
     task_entry=fn; task_context=ctx; if (out) *out=reinterpret_cast<void*>(1); return pdPASS;
 }
 int xTaskNotify(TaskHandle_t, uint32_t cmd, eNotifyAction) { notifications.push_back(cmd); pending_notification = cmd; return pdTRUE; }
@@ -195,6 +197,10 @@ class TestStorage final : public fg::KeyValueStore {
 public:
     fg::StoreResult get(const std::string& key, std::vector<uint8_t>* value) const override { return backing.get(key, value); }
     fg::StoreResult put(const std::string& key, const std::vector<uint8_t>& value) override {
+        if (key == failed_put) {
+            if (persist_failure) backing.put(key, value);
+            return fg::StoreResult::Failed;
+        }
         const auto result = backing.put(key, value);
         if (key == "ota_attempt" && ++ota_writes == fail_ota_write) return fg::StoreResult::Failed;
         return result;
@@ -202,6 +208,8 @@ public:
     fg::StoreResult erase(const std::string& key) override { return backing.erase(key); }
     fg::MemoryKeyValueStore backing;
     unsigned ota_writes = 0, fail_ota_write = 0;
+    std::string failed_put;
+    bool persist_failure = false;
 };
 
 httpd_req_t request(httpd_method_t method, const char* uri, const std::string& body = {},
@@ -428,27 +436,42 @@ int main() {
     bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
     bad_ntp.headers["Origin"] = "https://other.example";
     require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "403 Forbidden", "NTP changes require same origin");
-    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\\n\"}", cookie, csrf);
+    bad_ntp = request(HTTP_POST, "/api/ntp", "{\"server\":\"::1:\"}", cookie, csrf);
     require(send(server, bad_ntp) == ESP_OK && bad_ntp.status == "400 Bad Request", "invalid NTP server is rejected");
+    storage.failed_put = "ntp_server";
+    storage.persist_failure = true;
     notifications.clear();
     auto ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    require(send(server, ntp_update) == ESP_OK && ntp_update.status == "503 Service Unavailable" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Cancel)}),
+            "ambiguous NTP write cancels instead of finalizing a restart");
+    storage.failed_put.clear();
+    storage.persist_failure = false;
+
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    notifications.clear();
+    auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
+                                  "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",
+                                  cookie, csrf);
+    mqtt_settings.fail_send = true;
+    require(send(server, mqtt_settings) == ESP_FAIL && mqtt_settings.status == "202 Accepted" &&
+                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
+                                                        static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
+            "committed MQTT settings notify the safe restart even when response send fails");
+    const unsigned restart_tasks_before_ntp = settings_restart_tasks;
+    ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
+    require(send(server, ntp_update) == ESP_OK && ntp_update.status == "409 Conflict" &&
+                settings_restart_tasks == restart_tasks_before_ntp,
+            "pending MQTT restart rejects NTP without allocating a second restart task");
+#else
+    notifications.clear();
+    ntp_update = request(HTTP_POST, "/api/ntp", "{\"server\":\"time.example\"}", cookie, csrf);
     ntp_update.fail_send = true;
     require(send(server, ntp_update) == ESP_FAIL && ntp_update.status == "202 Accepted" &&
                 ntp_update.response == "{\"reboot_required\":true}" &&
                 notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
                                                         static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
-            "saved NTP settings use the response-aware safe restart admission");
-
-#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    notifications.clear();
-    auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
-                                 "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",
-                                 cookie, csrf);
-    mqtt_settings.fail_send = true;
-    require(send(server, mqtt_settings) == ESP_FAIL && mqtt_settings.status == "202 Accepted" &&
-                notifications == std::vector<unsigned>({static_cast<unsigned>(fg::OtaRestartCommand::Finalized),
-                                                         static_cast<unsigned>(fg::OtaRestartCommand::ResponseSent)}),
-            "committed MQTT settings notify the safe restart even when response send fails");
+            "NTP retry after cancellation uses the response-aware safe restart admission");
 #endif
 
     auto upload = request(HTTP_POST, "/api/ota/upload", "xx", cookie, "bad");

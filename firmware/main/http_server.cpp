@@ -193,9 +193,9 @@ AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, Provisioni
                           FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
                           HubCommandLedger& hub_ledger, TimeService& time_service)
     : storage_(storage), config_(config), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
-      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), auth_(storage),
+      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), settings_restart_(settings_restart_port_), auth_(storage),
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-      mqtt_settings_(config_, mqtt_restart_, std::move(active_mqtt)),
+      mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)),
 #endif
       auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
       network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"})
@@ -568,22 +568,21 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         return json_response(request, "200 OK", "{\"server\":" + json_quote(server) + "}");
     }
     if (path == "/api/ntp") {
-        if (ntp_restart_pending_)
+        if (settings_restart_.busy())
             return json_response(request, "409 Conflict", "{\"error\":\"NTP settings reboot is pending\"}");
-        if (!ntp_restart_.reserve())
+        if (!settings_restart_.reserve())
             return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
         if (!valid_ntp_server(fields["server"])) {
-            ntp_restart_.cancel();
+            settings_restart_.cancel();
             return json_response(request, "400 Bad Request", "{\"error\":\"Invalid NTP server\"}");
         }
         if (config_.save_ntp_server(fields["server"]) != StoreResult::Ok) {
-            ntp_restart_.cancel();
+            settings_restart_.cancel();
             return json_response(request, "503 Service Unavailable", "{\"error\":\"NTP settings unavailable\"}");
         }
-        ntp_restart_pending_ = true;
-        ntp_restart_.finalize();
+        settings_restart_.finalize();
         const esp_err_t response = json_response(request, "202 Accepted", "{\"reboot_required\":true}");
-        ntp_restart_.response_finished();
+        settings_restart_.response_finished();
         return response;
     }
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
