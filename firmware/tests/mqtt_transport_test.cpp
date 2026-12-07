@@ -271,6 +271,35 @@ void test_retained_state_retries_its_own_failed_publication_after_availability_d
     require(published_count(port, "site/gate/availability") == 1, "delivered availability is not retried");
     require(published_count(port, "site/gate/state") == 2, "deleted state is retried with a bounded snapshot");
 }
+
+void test_saturated_completion_tracking_preserves_both_retained_terminal_outcomes()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize journal");
+    AuditPublisher journal(store);
+    FakeMqttPort port;
+    device_mqtt::Client client(port);
+    auto transport = std::make_shared<MqttTransport>(client, MqttSettings{true, "broker", 1883, {}, {}, "site/gate"});
+
+    require(transport->start(journal), "start MQTT mapper");
+    client.run(1);
+    for (uint32_t correlation = 17; correlation < 31; ++correlation)
+        require(client.publish({"site/gate/fill", "pending", false, 1, correlation}) == device_mqtt::PublishResult::Accepted,
+                "fill bounded completion tracking");
+    client.publish({"site/gate/fill", "overflow", false, 1, 33});
+    port.deleted(1);
+    port.deleted(2);
+    client.run(2);
+    transport->poll();
+    port.acknowledge_all();
+    client.run(3);
+
+    require(published_count(port, "site/gate/availability") == 2,
+            "availability retries after its retained completion is consumed");
+    require(published_count(port, "site/gate/state") == 2,
+            "state retries after its retained completion is consumed");
+}
 }
 
 int main()
@@ -282,5 +311,6 @@ int main()
     test_reconnect_retries_coalesced_retained_state_after_delivery_pressure();
     test_transient_disconnect_still_republishes_current_retained_state();
     test_retained_state_retries_its_own_failed_publication_after_availability_delivers();
+    test_saturated_completion_tracking_preserves_both_retained_terminal_outcomes();
     return EXIT_SUCCESS;
 }

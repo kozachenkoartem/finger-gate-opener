@@ -63,6 +63,7 @@ void MqttTransport::poll()
     const auto diagnostics = client_.diagnostics();
     if (diagnostics.connection_generation != connection_generation_) {
         connection_generation_ = diagnostics.connection_generation;
+        client_.release_completion(availability_.correlation);
         availability_.payload = "online";
         availability_.pending = true;
         availability_.inflight = false;
@@ -87,6 +88,7 @@ bool MqttTransport::subscribe()
 
 void MqttTransport::update_retained_state(bool connected)
 {
+    client_.release_completion(state_.correlation);
     state_.payload = std::string("{\"connected\":") + (connected ? "true" : "false") +
                      ",\"dropped\":" + std::to_string(dropped_count()) + "}";
     state_.pending = true;
@@ -98,11 +100,16 @@ void MqttTransport::flush_retained()
 {
     for (auto* snapshot : {&availability_, &state_}) {
         if (snapshot->inflight) {
-            const auto completion = client_.completion(snapshot->correlation);
+            const auto completion = client_.consume_completion(snapshot->correlation);
             if (completion == device_mqtt::Completion::Delivered) {
                 snapshot->inflight = false;
                 snapshot->pending = false;
+                snapshot->correlation = 0;
             } else if (completion == device_mqtt::Completion::Dropped) {
+                snapshot->inflight = false;
+                snapshot->pending = true;
+                snapshot->correlation = 0;
+            } else if (completion == device_mqtt::Completion::Unknown) {
                 snapshot->inflight = false;
                 snapshot->pending = true;
                 snapshot->correlation = 0;
