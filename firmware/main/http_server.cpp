@@ -197,12 +197,11 @@ AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, Provisioni
 #endif
                            )
     : storage_(storage), config_(config), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
-      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), settings_restart_(settings_restart_port_), auth_(storage),
+      hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), settings_restart_(settings_restart_port_),
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-       mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)),
-       mqtt_status_(std::move(mqtt_status)),
+      mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)), mqtt_status_(std::move(mqtt_status)),
 #endif
-      auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
+      auth_(storage), auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
       network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"})
 #if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
       , sse_transport_(audit_, hub_auth_)
