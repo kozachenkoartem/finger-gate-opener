@@ -31,7 +31,11 @@ public:
     AdminServer(KeyValueStore& storage, ConfigStore& config, Provisioning& provisioning,
 #endif
                 FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
-                HubCommandLedger& hub_ledger, TimeService& time_service);
+                HubCommandLedger& hub_ledger, TimeService& time_service
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+                , MqttStatusProvider mqtt_status = {}
+#endif
+                );
     void start();
 
 private:
@@ -62,6 +66,7 @@ private:
     SettingsRestartCoordinator settings_restart_;
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     MqttSettingsController mqtt_settings_;
+    MqttStatusProvider mqtt_status_;
 #endif
     AuthService auth_;
     device_web::AuthHttp auth_http_;

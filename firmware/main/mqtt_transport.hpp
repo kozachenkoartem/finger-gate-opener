@@ -20,20 +20,32 @@ public:
     void enqueue(AuditCursor id) override;
     bool on_audit_record(const AuditRecord& record) override;
     void on_audit_stream_retired() override;
-    uint32_t dropped_count() const { return dropped_count_.load(); }
+    uint32_t dropped_count() const { return client_.diagnostics().dropped; }
     device_mqtt::Diagnostics diagnostics() const { return client_.diagnostics(); }
+    MqttRuntimeStatus status() const;
 
 private:
     bool subscribe();
-    void publish_state(bool connected);
-    void publish(const std::string& topic, const std::string& payload, bool retain);
+    void update_retained_state(bool connected);
+    void flush_retained();
+    void publish_event(const AuditRecord& record);
+    struct RetainedSnapshot {
+        std::string topic;
+        std::string payload;
+        bool pending = false;
+        bool inflight = false;
+        uint32_t delivered = 0;
+        uint32_t dropped = 0;
+    };
 
     device_mqtt::Client& client_;
     const MqttSettings settings_;
     AuditPublisher* publisher_ = nullptr;
     std::atomic<bool> resubscribe_{false};
-    std::atomic<uint32_t> dropped_count_{0};
     bool connected_ = false;
+    uint64_t connection_generation_ = 0;
+    RetainedSnapshot availability_;
+    RetainedSnapshot state_;
 };
 
 }

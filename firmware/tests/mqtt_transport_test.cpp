@@ -34,6 +34,7 @@ public:
     }
 
     void connect() { listener_->on_connected(); }
+    void disconnect() { listener_->on_disconnected(); }
     void acknowledge_all()
     {
         for (size_t index = 0; index < published.size(); ++index)
@@ -44,6 +45,14 @@ public:
     Listener* listener_ = nullptr;
     std::vector<device_mqtt::PublishRequest> published;
 };
+
+size_t published_count(const FakeMqttPort& port, const std::string& topic)
+{
+    size_t count = 0;
+    for (const auto& request : port.published)
+        if (request.topic == topic) ++count;
+    return count;
+}
 
 AuditRecord access_record()
 {
@@ -161,6 +170,77 @@ void test_journal_clear_resubscribes_from_application_polling()
         replacement_event_seen = replacement_event_seen || (request.topic == "site/gate/event" && request.payload.find(replacement_id) != std::string::npos);
     require(replacement_event_seen, "next persisted record is replayed after clear");
 }
+
+void test_reconnect_retries_coalesced_retained_state_after_delivery_pressure()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize journal");
+    AuditPublisher journal(store);
+    FakeMqttPort port;
+    device_mqtt::Client client(port);
+    auto transport = std::make_shared<MqttTransport>(client, MqttSettings{true, "broker", 1883, {}, {}, "site/gate"});
+
+    require(transport->start(journal), "start MQTT mapper");
+    client.run(1);
+    port.connect();
+    client.run(2);
+    port.acknowledge_all();
+    client.run(3);
+    port.disconnect();
+    client.run(4);
+    for (unsigned index = 0; index < 8; ++index)
+        require(journal.append(access_record()), "append event that consumes inflight capacity");
+    client.run(5);
+    port.connect();
+    client.run(6);
+    transport->poll();
+    client.run(7);
+    port.acknowledge_all();
+    client.run(8);
+    transport->poll();
+    client.run(9);
+    port.acknowledge_all();
+    client.run(10);
+    transport->poll();
+    const size_t availability_after_delivery = published_count(port, "site/gate/availability");
+    const size_t state_after_delivery = published_count(port, "site/gate/state");
+    transport->poll();
+    client.run(11);
+
+    require(published_count(port, "site/gate/availability") >= 2, "online availability is retried after pressure");
+    require(published_count(port, "site/gate/state") >= 2, "current retained state is retried after pressure");
+    require(published_count(port, "site/gate/availability") == availability_after_delivery &&
+                published_count(port, "site/gate/state") == state_after_delivery,
+            "delivered retained snapshots are not retried indefinitely");
+}
+
+void test_transient_disconnect_still_republishes_current_retained_state()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize journal");
+    AuditPublisher journal(store);
+    FakeMqttPort port;
+    device_mqtt::Client client(port);
+    auto transport = std::make_shared<MqttTransport>(client, MqttSettings{true, "broker", 1883, {}, {}, "site/gate"});
+
+    require(transport->start(journal), "start MQTT mapper");
+    client.run(1);
+    port.connect();
+    client.run(2);
+    transport->poll();
+    const auto generation = client.diagnostics().connection_generation;
+    port.disconnect();
+    port.connect();
+    client.run(3);
+    require(client.diagnostics().connection_generation == generation + 1, "client records transient reconnect generation");
+    transport->poll();
+    client.run(4);
+
+    require(published_count(port, "site/gate/availability") >= 2, "transient reconnect republishes availability");
+    require(published_count(port, "site/gate/state") >= 2, "transient reconnect republishes current state");
+}
 }
 
 int main()
@@ -169,5 +249,7 @@ int main()
     test_boot_replay_enqueues_events_after_mqtt_client_start();
     test_queue_full_does_not_detach_the_journal_subscriber();
     test_journal_clear_resubscribes_from_application_polling();
+    test_reconnect_retries_coalesced_retained_state_after_delivery_pressure();
+    test_transient_disconnect_still_republishes_current_retained_state();
     return EXIT_SUCCESS;
 }

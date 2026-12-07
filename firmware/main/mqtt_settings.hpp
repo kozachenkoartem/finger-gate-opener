@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -28,6 +29,17 @@ struct MqttSettingsView {
     bool password_configured = false;
     std::string topic_prefix = kDefaultMqttTopicPrefix;
 };
+
+struct MqttRuntimeStatus {
+    bool configured = false;
+    bool connected = false;
+    std::string last_error = "none";
+    uint32_t reconnect_count = 0;
+    uint32_t delivery_errors = 0;
+    uint32_t dropped = 0;
+};
+
+using MqttStatusProvider = std::function<MqttRuntimeStatus()>;
 
 struct MqttSettingsUpdate {
     bool enabled = false;

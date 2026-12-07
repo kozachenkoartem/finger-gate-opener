@@ -190,12 +190,17 @@ AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, MqttSettin
 #else
 AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, Provisioning& provisioning,
 #endif
-                          FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
-                          HubCommandLedger& hub_ledger, TimeService& time_service)
+                           FingerprintTask& fingerprints, DoorSensor& door_sensor, AuditPublisher& audit, HubAuth& hub_auth,
+                           HubCommandLedger& hub_ledger, TimeService& time_service
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+                           , MqttStatusProvider mqtt_status
+#endif
+                           )
     : storage_(storage), config_(config), provisioning_(provisioning), fingerprints_(fingerprints), door_sensor_(door_sensor), audit_(audit),
       hub_auth_(hub_auth), hub_ledger_(hub_ledger), time_service_(time_service), settings_restart_(settings_restart_port_), auth_(storage),
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-      mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)),
+       mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)),
+       mqtt_status_(std::move(mqtt_status)),
 #endif
       auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
       network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"})
@@ -588,10 +593,15 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
     if (path == "/api/mqtt" && request->method == HTTP_GET) {
         const auto view = redact_mqtt_settings(mqtt_settings_.active_settings());
+        const auto status = mqtt_status_ ? mqtt_status_() : MqttRuntimeStatus{};
         return json_response(request, "200 OK", std::string("{\"enabled\":") + (view.enabled ? "true" : "false") +
-                             ",\"host\":" + json_quote(view.host) + ",\"port\":" + std::to_string(view.port) +
-                             ",\"username\":" + json_quote(view.username) + ",\"password_configured\":" +
-                             (view.password_configured ? "true" : "false") + ",\"topic_prefix\":" + json_quote(view.topic_prefix) + "}");
+                              ",\"host\":" + json_quote(view.host) + ",\"port\":" + std::to_string(view.port) +
+                              ",\"username\":" + json_quote(view.username) + ",\"password_configured\":" +
+                              (view.password_configured ? "true" : "false") + ",\"topic_prefix\":" + json_quote(view.topic_prefix) +
+                              ",\"configured\":" + (status.configured ? "true" : "false") + ",\"connected\":" +
+                              (status.connected ? "true" : "false") + ",\"last_error\":" + json_quote(status.last_error) +
+                              ",\"reconnect_count\":" + std::to_string(status.reconnect_count) + ",\"delivery_errors\":" +
+                              std::to_string(status.delivery_errors) + ",\"dropped\":" + std::to_string(status.dropped) + "}");
     }
     if (path == "/api/mqtt") {
         uint32_t port = 0;

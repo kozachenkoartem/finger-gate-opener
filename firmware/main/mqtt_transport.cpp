@@ -4,6 +4,23 @@
 #include <utility>
 
 namespace fg {
+namespace {
+const char* error_name(device_mqtt::Error error)
+{
+    switch (error) {
+    case device_mqtt::Error::None: return "none";
+    case device_mqtt::Error::InvalidConfiguration: return "invalid_configuration";
+    case device_mqtt::Error::ClientRejected: return "client_rejected";
+    case device_mqtt::Error::BrokerRejected: return "broker_rejected";
+    case device_mqtt::Error::ConnectionLost: return "connection_lost";
+    case device_mqtt::Error::NoticeOverflow: return "notice_overflow";
+    case device_mqtt::Error::OutboxDeleted: return "outbox_deleted";
+    case device_mqtt::Error::InflightTimeout: return "inflight_timeout";
+    }
+    return "unknown";
+}
+}
+
 MqttTransport::MqttTransport(device_mqtt::Client& client, MqttSettings settings)
     : client_(client), settings_(std::move(settings)) {}
 
@@ -15,8 +32,12 @@ bool MqttTransport::start(AuditPublisher& publisher)
                                      "finger-gate", settings_.topic_prefix + "/availability", "offline", 16, 8, 30, 4096,
                                      device_mqtt::Transport::Tcp};
     if (client_.start(config) != device_mqtt::StartResult::Accepted) return false;
-    publish(settings_.topic_prefix + "/availability", "online", true);
-    publish_state(false);
+    availability_.topic = settings_.topic_prefix + "/availability";
+    state_.topic = settings_.topic_prefix + "/state";
+    availability_.payload = "online";
+    availability_.pending = true;
+    update_retained_state(false);
+    flush_retained();
     return subscribe();
 }
 
@@ -26,8 +47,7 @@ void MqttTransport::enqueue(AuditCursor)
 
 bool MqttTransport::on_audit_record(const AuditRecord& record)
 {
-    if (settings_.enabled)
-        publish(settings_.topic_prefix + "/event", audit_event_mqtt_json(record), false);
+    if (settings_.enabled) publish_event(record);
     return true;
 }
 
@@ -40,11 +60,18 @@ void MqttTransport::poll()
 {
     if (resubscribe_.exchange(false) && !subscribe()) resubscribe_.store(true);
     if (!settings_.enabled) return;
-    const bool connected = client_.diagnostics().connected;
-    if (connected == connected_) return;
-    connected_ = connected;
-    if (connected) publish(settings_.topic_prefix + "/availability", "online", true);
-    publish_state(connected);
+    const auto diagnostics = client_.diagnostics();
+    if (diagnostics.connection_generation != connection_generation_) {
+        connection_generation_ = diagnostics.connection_generation;
+        availability_.payload = "online";
+        availability_.pending = true;
+        availability_.inflight = false;
+        update_retained_state(diagnostics.connected);
+    } else if (diagnostics.connected != connected_) {
+        update_retained_state(diagnostics.connected);
+    }
+    connected_ = diagnostics.connected;
+    flush_retained();
 }
 
 bool MqttTransport::subscribe()
@@ -57,15 +84,43 @@ bool MqttTransport::subscribe()
     return true;
 }
 
-void MqttTransport::publish_state(bool connected)
+void MqttTransport::update_retained_state(bool connected)
 {
-    publish(settings_.topic_prefix + "/state", std::string("{\"connected\":") + (connected ? "true" : "false") +
-                ",\"dropped\":" + std::to_string(dropped_count_.load()) + "}", true);
+    state_.payload = std::string("{\"connected\":") + (connected ? "true" : "false") +
+                     ",\"dropped\":" + std::to_string(dropped_count()) + "}";
+    state_.pending = true;
+    state_.inflight = false;
 }
 
-void MqttTransport::publish(const std::string& topic, const std::string& payload, bool retain)
+void MqttTransport::flush_retained()
 {
-    if (client_.publish({topic, payload, retain, 1}) != device_mqtt::PublishResult::Accepted) ++dropped_count_;
+    const auto diagnostics = client_.diagnostics();
+    for (auto* snapshot : {&availability_, &state_}) {
+        if (snapshot->inflight && diagnostics.dropped > snapshot->dropped) {
+            snapshot->inflight = false;
+            snapshot->pending = true;
+        } else if (snapshot->inflight && diagnostics.delivered > snapshot->delivered) {
+            snapshot->inflight = false;
+            snapshot->pending = false;
+        }
+        if (!snapshot->pending || snapshot->inflight) continue;
+        if (client_.publish({snapshot->topic, snapshot->payload, true, 1}) != device_mqtt::PublishResult::Accepted) continue;
+        snapshot->inflight = true;
+        snapshot->delivered = diagnostics.delivered;
+        snapshot->dropped = diagnostics.dropped;
+    }
+}
+
+void MqttTransport::publish_event(const AuditRecord& record)
+{
+    client_.publish({settings_.topic_prefix + "/event", audit_event_mqtt_json(record), false, 1});
+}
+
+MqttRuntimeStatus MqttTransport::status() const
+{
+    const auto diagnostics = client_.diagnostics();
+    return {diagnostics.configured, diagnostics.connected, error_name(diagnostics.last_error), diagnostics.reconnect_count,
+            diagnostics.delivery_errors, diagnostics.dropped};
 }
 
 }

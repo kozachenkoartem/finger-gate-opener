@@ -133,7 +133,9 @@ std::string audit_event_sse_frame(const AuditRecord& record)
 
 std::string audit_event_mqtt_json(const AuditRecord& record)
 {
-    return "{" + common_json(record) + "}";
+    return "{" + common_json(record) + ",\"type\":" + json_string(type_name(record.type)) +
+        ",\"result\":" + json_string(result_name(record.result)) + ",\"source\":" +
+        json_string(source_name(record.source)) + "}";
 }
 
 }

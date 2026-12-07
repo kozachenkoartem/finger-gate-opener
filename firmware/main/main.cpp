@@ -233,7 +233,8 @@ extern "C" void app_main()
     if (network_result == ESP_OK) {
         fg::ota_boot_guard_ready(fg::OtaBootHealth::kNetwork);
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-        static fg::AdminServer admin(storage, config, active_mqtt, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
+        static fg::AdminServer admin(storage, config, active_mqtt, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger,
+                                     time_service, [&] { return mqtt_transport->status(); });
 #else
         static fg::AdminServer admin(storage, config, provisioning, fingerprint_task, door_sensor, audit, hub_auth, hub_ledger, time_service);
 #endif

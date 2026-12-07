@@ -277,7 +277,9 @@ int main() {
     fg::DoorSensor door(audit, config);
     fg::TimeService time;
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    fg::AdminServer server(storage, config, {}, provisioning, fingerprint, door, audit, hub, ledger, time);
+    const fg::MqttRuntimeStatus mqtt_status{true, true, "connection_lost", 7, 11, 13};
+    fg::AdminServer server(storage, config, {true, "broker", 1883, "gate", "mqtt-secret", "site/gate"}, provisioning, fingerprint, door, audit, hub, ledger, time,
+                           [mqtt_status] { return mqtt_status; });
 #else
     fg::AdminServer server(storage, config, provisioning, fingerprint, door, audit, hub, ledger, time);
 #endif
@@ -452,6 +454,16 @@ int main() {
     storage.persist_failure = false;
 
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    auto mqtt_status_response = request(HTTP_GET, "/api/mqtt", {}, cookie);
+    require(send(server, mqtt_status_response) == ESP_OK && mqtt_status_response.status == "200 OK" &&
+                mqtt_status_response.response.find("\"configured\":true") != std::string::npos &&
+                mqtt_status_response.response.find("\"connected\":true") != std::string::npos &&
+                mqtt_status_response.response.find("\"last_error\":\"connection_lost\"") != std::string::npos &&
+                mqtt_status_response.response.find("\"reconnect_count\":7") != std::string::npos &&
+                mqtt_status_response.response.find("\"delivery_errors\":11") != std::string::npos &&
+                mqtt_status_response.response.find("\"dropped\":13") != std::string::npos &&
+                mqtt_status_response.response.find("mqtt-secret") == std::string::npos,
+            "MQTT status is credential-free and exposes runtime diagnostics");
     notifications.clear();
     auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
                                   "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",

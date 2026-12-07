@@ -98,6 +98,25 @@ void test_mqtt_distinguishes_fingerprint_access_from_accepted_hub_gate_command()
             "accepted gate command does not claim a physical passage without contact confirmation");
 }
 
+void test_mqtt_envelope_has_public_semantic_schema_for_known_and_unknown_events()
+{
+    AuditRecord known = access_record();
+    const std::string known_json = audit_event_mqtt_json(known);
+    require(known_json.find("\"type\":\"access\"") != std::string::npos, "known MQTT event has public type");
+    require(known_json.find("\"result\":\"granted\"") != std::string::npos, "known MQTT event has public result");
+    require(known_json.find("\"source\":\"fingerprint\"") != std::string::npos, "known MQTT event has public source");
+
+    AuditRecord unknown = known;
+    unknown.event_code = 0xeeee;
+    unknown.type = static_cast<AuditType>(255);
+    unknown.result = static_cast<AuditResultCode>(255);
+    unknown.source = static_cast<AuditSource>(255);
+    const std::string unknown_json = audit_event_mqtt_json(unknown);
+    require(unknown_json.find("\"type\":\"unknown\"") != std::string::npos, "unknown MQTT event keeps unknown type");
+    require(unknown_json.find("\"result\":\"unknown\"") != std::string::npos, "unknown MQTT event keeps unknown result");
+    require(unknown_json.find("\"source\":\"unknown\"") != std::string::npos, "unknown MQTT event keeps unknown source");
+}
+
 void test_door_fields_include_persisted_elapsed_time()
 {
     MemoryAuditStorage storage;
@@ -204,6 +223,7 @@ int main()
     test_timestamp_is_additive_and_numeric_when_known();
     test_mqtt_event_envelope_is_public_and_preserves_the_journal_id();
     test_mqtt_distinguishes_fingerprint_access_from_accepted_hub_gate_command();
+    test_mqtt_envelope_has_public_semantic_schema_for_known_and_unknown_events();
     test_door_fields_include_persisted_elapsed_time();
     test_gate_pulse_event_is_distinct();
     test_incomplete_ota_has_no_complete_image_digest();
