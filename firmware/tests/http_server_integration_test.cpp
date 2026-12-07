@@ -47,7 +47,7 @@ void* task_context = nullptr;
 std::map<std::pair<std::string, httpd_method_t>, esp_err_t (*)(httpd_req_t*)> registered_handlers;
 std::map<std::pair<std::string, httpd_method_t>, httpd_handle_t> registered_servers;
 std::map<std::pair<std::string, httpd_method_t>, void*> registered_contexts;
-unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0;
+unsigned started_servers = 0, admin_route_limit = 0, admin_route_count = 0, stopped_servers = 0;
 }
 
 size_t httpd_req_get_hdr_value_len(httpd_req_t* req, const char* name) { return req->headers[name].size(); }
@@ -80,7 +80,7 @@ esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t* conf
     *server = reinterpret_cast<void*>(static_cast<uintptr_t>(started_servers));
     return ESP_OK;
 }
-esp_err_t httpd_ssl_stop(httpd_handle_t) { return ESP_OK; }
+esp_err_t httpd_ssl_stop(httpd_handle_t) { ++stopped_servers; return ESP_OK; }
 esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t* uri) {
     if (server == reinterpret_cast<void*>(1) && ++admin_route_count > admin_route_limit) return ESP_FAIL;
     registered_handlers[{uri->uri, uri->method}] = uri->handler;
@@ -180,7 +180,7 @@ bool GateActuator::force_inactive() { ++shutdown_attempts; return shutdown_attem
 std::string FingerprintTask::snapshot_json() { return "{}"; }
 std::string FingerprintTask::gate_pulse_json() { return "{}"; }
 CommandReceipt FingerprintTask::set_gate_pulse(uint32_t) { return {}; }
-CommandReceipt FingerprintTask::submit(const FingerprintCommand&) { return {}; }
+CommandReceipt FingerprintTask::submit(const FingerprintCommand&) { return {1, {}}; }
 DoorSensor::DoorSensor(AuditPublisher& audit, ConfigStore& settings) : owner_(settings, audit) {}
 uint64_t DoorSensor::configure(DoorSensorConfig) { return 0; }
 uint64_t DoorSensor::command_boot_id() const { return 0; }
@@ -287,7 +287,10 @@ int main() {
     server.start();
     require(task_entry != nullptr, "HTTP startup task created");
     task_entry(task_context);
-    require(!registered_handlers.empty(), "HTTP routes registered");
+    require(!registered_handlers.empty() && stopped_servers == 0, "HTTP registers every route without stopping the server");
+    require(registered_handlers.count({"/api/v1/events", HTTP_GET}) == 1 &&
+                registered_handlers.count({"/api/v1/gate/open", HTTP_POST}) == 1,
+            "hub events and gate routes remain registered");
 #if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
     require(started_servers == 2, "SSE build starts its dedicated HTTPS listener");
     require(registered_handlers.count({"/api/v1/events/stream", HTTP_GET}) == 1 &&
@@ -401,6 +404,15 @@ int main() {
     require(send(server, login) == ESP_OK && login.status == "200 OK", "new password accepted");
     cookie = login.response_headers.at("Set-Cookie").substr(0, login.response_headers.at("Set-Cookie").find(';'));
     csrf = json_string(login.response, "csrf");
+
+    std::string hub_token;
+    require(hub.create_or_rotate(&hub_token) == fg::HubAuthResult::Ok, "create hub token for registered routes");
+    auto hub_events = request(HTTP_GET, "/api/v1/events");
+    hub_events.headers["Authorization"] = "Bearer " + hub_token;
+    require(send(server, hub_events) == ESP_OK && hub_events.status == "200 OK", "hub events route works after registration");
+    auto hub_gate = request(HTTP_POST, "/api/v1/gate/open", "{\"request_id\":\"route-capacity-test\"}");
+    hub_gate.headers["Authorization"] = "Bearer " + hub_token;
+    require(send(server, hub_gate) == ESP_OK && hub_gate.status == "202 Accepted", "hub gate route works after registration");
     auto cross_delete = request(HTTP_DELETE, "/api/hub/token", {}, cookie, csrf);
     cross_delete.headers["Origin"] = "https://other.example";
     require(send(server, cross_delete) == ESP_OK && cross_delete.status == "403 Forbidden", "cross-origin DELETE denied");
@@ -464,6 +476,12 @@ int main() {
                 mqtt_status_response.response.find("\"dropped\":13") != std::string::npos &&
                 mqtt_status_response.response.find("mqtt-secret") == std::string::npos,
             "MQTT status is credential-free and exposes runtime diagnostics");
+    notifications.clear();
+    const std::string invalid_utf8_mqtt_body = "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"" +
+                                                std::string("\xc2") + "\",\"topic_prefix\":\"home/gate/front\"}";
+    auto invalid_utf8_mqtt = request(HTTP_POST, "/api/mqtt", invalid_utf8_mqtt_body, cookie, csrf);
+    require(send(server, invalid_utf8_mqtt) == ESP_OK && invalid_utf8_mqtt.status == "400 Bad Request" && notifications.empty(),
+            "invalid UTF-8 MQTT POST does not save settings or schedule a reboot");
     notifications.clear();
     auto mqtt_settings = request(HTTP_POST, "/api/mqtt",
                                   "{\"enabled\":\"true\",\"host\":\"broker.example\",\"port\":\"1883\",\"username\":\"gate\",\"password\":\"secret\",\"topic_prefix\":\"home/gate/front\"}",

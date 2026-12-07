@@ -77,6 +77,7 @@ private:
 };
 
 bool valid_mqtt_settings(const MqttSettings& settings);
+bool valid_mqtt_utf8(const std::string& value);
 MqttSettingsView redact_mqtt_settings(const MqttSettings& settings);
 
 class MqttSettingsController {

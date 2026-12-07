@@ -51,7 +51,13 @@ const char* hub_command_state_name(HubCommandState state)
 constexpr char kLogTag[] = "admin_https";
 constexpr size_t kMaxHeader = 1024;
 constexpr uint32_t kServerStartupStack = 12288;
-constexpr size_t kAdminRouteLimit = 37;
+constexpr size_t kAdminCommonRouteCount = 37;
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+constexpr size_t kAdminTransportRouteCount = 2;
+#else
+constexpr size_t kAdminTransportRouteCount = 0;
+#endif
+constexpr size_t kAdminRouteLimit = kAdminCommonRouteCount + kAdminTransportRouteCount;
 constexpr uint16_t kAdminControlPort = 32768;
 constexpr uint64_t kOtaTotalTimeoutMs = 300000;
 constexpr uint64_t kOtaIdleTimeoutMs = 10000;
@@ -424,6 +430,8 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/ntp") allowed = {"server"};
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
         if (path == "/api/mqtt") allowed = {"enabled", "host", "port", "username", "password", "topic_prefix"};
+        if (path == "/api/mqtt" && !valid_mqtt_utf8(body))
+            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
 #endif
         if (!parse_admin_json(header(request, "Content-Type"), body, allowed, &fields)) {
             return json_response(request, "400 Bad Request", "{\"error\":\"Expected a JSON object with known string fields\"}");

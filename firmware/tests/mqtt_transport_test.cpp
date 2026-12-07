@@ -95,7 +95,7 @@ void test_persisted_event_is_published_as_non_retained_qos_one_envelope()
     require(event_seen, "persisted event reaches MQTT");
 }
 
-void test_boot_replay_enqueues_events_after_mqtt_client_start()
+void test_boot_subscription_skips_history_and_delivers_future_records()
 {
     MemoryAuditStorage storage;
     AuditStore store(storage);
@@ -112,7 +112,13 @@ void test_boot_replay_enqueues_events_after_mqtt_client_start()
     bool replay_seen = false;
     for (const auto& request : port.published)
         replay_seen = replay_seen || (request.topic == "site/gate/event" && request.payload.find("\"id\":\"1:1\"") != std::string::npos);
-    require(replay_seen, "existing journal record is replayed to MQTT");
+    require(!replay_seen, "existing journal record is not replayed to MQTT");
+    require(journal.append(access_record()), "append a record after MQTT boot subscription");
+    client.run(2);
+    bool future_seen = false;
+    for (const auto& request : port.published)
+        future_seen = future_seen || (request.topic == "site/gate/event" && request.payload.find("\"id\":\"1:2\"") != std::string::npos);
+    require(future_seen, "future persisted journal record reaches MQTT");
 }
 
 void test_queue_full_does_not_detach_the_journal_subscriber()
@@ -144,7 +150,7 @@ void test_queue_full_does_not_detach_the_journal_subscriber()
     require(final_event_seen, "post-recovery event reaches MQTT");
 }
 
-void test_journal_clear_resubscribes_from_application_polling()
+void test_journal_clear_resubscribes_from_current_tail()
 {
     MemoryAuditStorage storage;
     AuditStore store(storage);
@@ -160,17 +166,20 @@ void test_journal_clear_resubscribes_from_application_polling()
     client.run(2);
     require(journal.clear(), "clear journal");
     require(journal.append(access_record()), "append after clear");
-    AuditPage page;
-    require(store.read_after({}, 1, &page) == AuditResult::Ok && page.events.size() == 1, "read replacement record");
-    const std::string replacement_id = "\"id\":\"" + std::to_string(page.events[0].id.epoch) + ":" +
-                                       std::to_string(page.events[0].id.sequence) + "\"";
     transport->poll();
     client.run(3);
+    require(journal.append(access_record()), "append after resubscription");
+    AuditPage page;
+    require(store.read_after({}, AuditStore::kRecordCapacity, &page) == AuditResult::Ok && !page.events.empty(),
+            "read future record after resubscription");
+    const std::string future_id = "\"id\":\"" + std::to_string(page.events.back().id.epoch) + ":" +
+                                  std::to_string(page.events.back().id.sequence) + "\"";
+    client.run(4);
 
     bool replacement_event_seen = false;
     for (const auto& request : port.published)
-        replacement_event_seen = replacement_event_seen || (request.topic == "site/gate/event" && request.payload.find(replacement_id) != std::string::npos);
-    require(replacement_event_seen, "next persisted record is replayed after clear");
+        replacement_event_seen = replacement_event_seen || (request.topic == "site/gate/event" && request.payload.find(future_id) != std::string::npos);
+    require(replacement_event_seen, "next persisted record reaches MQTT after clear resubscription");
 }
 
 void test_reconnect_retries_coalesced_retained_state_after_delivery_pressure()
@@ -305,9 +314,9 @@ void test_saturated_completion_tracking_preserves_both_retained_terminal_outcome
 int main()
 {
     test_persisted_event_is_published_as_non_retained_qos_one_envelope();
-    test_boot_replay_enqueues_events_after_mqtt_client_start();
+    test_boot_subscription_skips_history_and_delivers_future_records();
     test_queue_full_does_not_detach_the_journal_subscriber();
-    test_journal_clear_resubscribes_from_application_polling();
+    test_journal_clear_resubscribes_from_current_tail();
     test_reconnect_retries_coalesced_retained_state_after_delivery_pressure();
     test_transient_disconnect_still_republishes_current_retained_state();
     test_retained_state_retries_its_own_failed_publication_after_availability_delivers();

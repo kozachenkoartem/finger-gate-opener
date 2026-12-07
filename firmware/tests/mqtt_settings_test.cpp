@@ -151,6 +151,27 @@ void test_invalid_broker_values_do_not_persist()
     require(restart.cancellations == 2 && restart.finalizations == 0, "invalid candidate releases its reservation");
 }
 
+void test_invalid_utf8_credentials_and_prefix_do_not_persist()
+{
+    TestStore storage;
+    fg::ConfigStore config(storage);
+    RestartCoordinator restart;
+    fg::MqttSettingsController controller(config, restart);
+
+    auto invalid_username = update();
+    invalid_username.username = "gate\xc2";
+    auto invalid_password = update();
+    invalid_password.password = std::string("secret\xed\xa0\x80");
+    auto invalid_prefix = update();
+    invalid_prefix.topic_prefix = "site/\xf4\x90\x80\x80";
+    require(controller.update(invalid_username) == fg::MqttSettingsUpdateResult::Invalid, "invalid UTF-8 username is rejected");
+    require(controller.update(invalid_password) == fg::MqttSettingsUpdateResult::Invalid, "invalid UTF-8 password is rejected");
+    require(controller.update(invalid_prefix) == fg::MqttSettingsUpdateResult::Invalid, "invalid UTF-8 prefix is rejected");
+    fg::MqttSettings saved;
+    require(config.load_mqtt(&saved) == fg::StoreResult::NotFound, "invalid UTF-8 leaves durable settings unchanged");
+    require(restart.cancellations == 3 && restart.finalizations == 0, "invalid UTF-8 cancels restart admission");
+}
+
 void test_restart_admission_and_persistence_failure_leave_active_snapshot_unchanged()
 {
     FaultStore storage;
@@ -229,6 +250,7 @@ void test_corrupt_mqtt_record_never_enables_boot_snapshot()
     fg::MqttSettings valid;
     valid.enabled = true;
     valid.host = "broker.example";
+    valid.username = "gate";
     valid.password = "secret";
     require(valid_config.save_mqtt(valid) == fg::StoreResult::Ok, "valid fixture persists");
     const auto complete = valid_storage.values.at("mqtt_settings");
@@ -244,6 +266,9 @@ void test_corrupt_mqtt_record_never_enables_boot_snapshot()
     auto trailing = complete;
     trailing.push_back(0);
     corrupt.push_back(trailing);
+    auto invalid_username = complete;
+    invalid_username[6 + invalid_username[4]] = 0xc2;
+    corrupt.push_back(invalid_username);
 
     for (const auto& bytes : corrupt) {
         TestStore storage;
@@ -264,6 +289,7 @@ int main()
     test_validated_settings_persist_for_next_boot();
     test_password_omission_preserves_and_empty_clears();
     test_invalid_broker_values_do_not_persist();
+    test_invalid_utf8_credentials_and_prefix_do_not_persist();
     test_restart_admission_and_persistence_failure_leave_active_snapshot_unchanged();
     test_ambiguous_mqtt_write_cancels_restart_and_releases_admission();
     test_shared_settings_restart_rejects_cross_route_reservations();

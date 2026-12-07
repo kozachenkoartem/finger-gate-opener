@@ -79,11 +79,7 @@ void MqttTransport::poll()
 bool MqttTransport::subscribe()
 {
     if (!publisher_) return false;
-    AuditPage replay;
-    const auto result = publisher_->subscribe_after(shared_from_this(), {}, &replay);
-    if (result != EventStreamResult::Ok) return false;
-    for (const auto& record : replay.events) on_audit_record(record);
-    return true;
+    return publisher_->subscribe_current(shared_from_this()) == EventStreamResult::Ok;
 }
 
 void MqttTransport::update_retained_state(bool connected)

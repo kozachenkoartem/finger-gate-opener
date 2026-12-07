@@ -11,7 +11,26 @@ constexpr size_t kMaximumMqttTopicPrefix = 128;
 
 bool valid_text(const std::string& value, size_t maximum)
 {
-    return value.size() <= maximum && value.find('\0') == std::string::npos;
+    if (value.size() > maximum) return false;
+    for (size_t index = 0; index < value.size();) {
+        const auto character = static_cast<unsigned char>(value[index]);
+        if (character < 0x80) {
+            if (!character) return false;
+            ++index;
+            continue;
+        }
+        const size_t width = character >= 0xc2 && character <= 0xdf ? 2 :
+                             character >= 0xe0 && character <= 0xef ? 3 :
+                             character >= 0xf0 && character <= 0xf4 ? 4 : 0;
+        if (!width || index + width > value.size()) return false;
+        for (size_t continuation = 1; continuation < width; ++continuation)
+            if ((static_cast<unsigned char>(value[index + continuation]) & 0xc0) != 0x80) return false;
+        const auto next = static_cast<unsigned char>(value[index + 1]);
+        if ((character == 0xe0 && next < 0xa0) || (character == 0xed && next >= 0xa0) ||
+            (character == 0xf0 && next < 0x90) || (character == 0xf4 && next >= 0x90)) return false;
+        index += width;
+    }
+    return true;
 }
 
 bool valid_host(const std::string& value)
@@ -39,6 +58,8 @@ bool valid_mqtt_settings(const MqttSettings& settings)
            valid_text(settings.password, kMaximumMqttPassword) && valid_topic_prefix(settings.topic_prefix) &&
            (!settings.enabled || valid_host(settings.host));
 }
+
+bool valid_mqtt_utf8(const std::string& value) { return valid_text(value, value.size()); }
 
 MqttSettingsView redact_mqtt_settings(const MqttSettings& settings)
 {

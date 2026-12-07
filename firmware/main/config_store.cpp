@@ -231,10 +231,10 @@ StoreResult ConfigStore::save_mqtt(const MqttSettings& settings)
 StoreResult ConfigStore::load_mqtt(MqttSettings* settings) const
 {
     if (!settings) return StoreResult::Corrupt;
+    *settings = {};
     std::vector<uint8_t> bytes;
     const StoreResult result = storage_.get(kMqttKey, &bytes);
     if (result == StoreResult::NotFound) {
-        *settings = {};
         return result;
     }
     if (result != StoreResult::Ok) return result;
