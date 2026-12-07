@@ -1,9 +1,16 @@
 # Hub API v1
 
-Finger Gate exposes a versioned HTTPS API for one trusted local Atlas hub. The
-device accepts connections only on the LAN: Atlas, not Finger Gate, is the
+Finger Gate exposes this versioned HTTPS API for one trusted local Atlas hub.
+The device accepts connections only on the LAN: Atlas, not Finger Gate, is the
 component that may be exposed to the Internet. Local fingerprint access keeps
-working when Atlas, Wi-Fi, SSE, or the hub token is unavailable.
+working when Atlas, Wi-Fi, SSE, or the hub token is unavailable. REST remains
+available in every event-transport build; only the SSE endpoint requires the
+`Server-sent events` selection. MQTT and None builds do not expose the SSE
+endpoint.
+
+MQTT is a distinct publish-only transport, not a second Hub API or a command
+channel. Its TCP trusted-LAN restriction, QoS recovery rules, and broker ACL
+are documented in [`mqtt.md`](mqtt.md).
 
 Atlas connects over HTTPS and pins the device certificate or certificate
 fingerprint. A self-signed certificate is therefore acceptable only with an
