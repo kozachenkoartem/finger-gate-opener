@@ -246,6 +246,14 @@ target_compile_features(audit_event_format_test PRIVATE cxx_std_17)
 target_include_directories(audit_event_format_test PRIVATE ../main)
 add_test(NAME audit_event_format_test COMMAND audit_event_format_test)
 
+add_executable(mqtt_transport_test mqtt_transport_test.cpp
+    ../main/mqtt_transport.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp ../main/time_service.cpp)
+target_compile_features(mqtt_transport_test PRIVATE cxx_std_17)
+target_include_directories(mqtt_transport_test PRIVATE ../main "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_mqtt/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_mqtt/tests/fake_esp")
+target_sources(mqtt_transport_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../shared/esp-device-components/components/device_mqtt/src/client.cpp")
+add_test(NAME mqtt_transport_test COMMAND mqtt_transport_test)
+
 add_executable(event_stream_test event_stream_test.cpp ../main/time_service.cpp ../main/audit_events.cpp ../main/audit_event_format.cpp ../main/audit_store.cpp)
 target_compile_features(event_stream_test PRIVATE cxx_std_17)
 target_include_directories(event_stream_test PRIVATE ../main)

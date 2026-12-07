@@ -131,4 +131,9 @@ std::string audit_event_sse_frame(const AuditRecord& record)
         ",\"source\":" + std::to_string(static_cast<unsigned>(record.source)) + "}\n\n";
 }
 
+std::string audit_event_mqtt_json(const AuditRecord& record)
+{
+    return "{" + common_json(record) + "}";
+}
+
 }

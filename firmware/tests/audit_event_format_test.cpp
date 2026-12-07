@@ -67,6 +67,37 @@ void test_timestamp_is_additive_and_numeric_when_known()
     require(sse.find("\"timestamp_ms\":1700000000123") != std::string::npos, "SSE emits known UTC timestamp");
 }
 
+void test_mqtt_event_envelope_is_public_and_preserves_the_journal_id()
+{
+    AuditRecord record = access_record();
+    const std::string secret = "mqtt-password";
+    std::copy(secret.begin(), secret.end(), record.request_id.begin());
+    const std::string mqtt = audit_event_mqtt_json(record);
+
+    require(mqtt.find("\"id\":\"7:42\"") != std::string::npos, "MQTT event ID uses the persisted cursor");
+    require(mqtt.find("\"event\":\"access.granted\"") != std::string::npos, "MQTT event keeps the access meaning");
+    require(mqtt.find("\"timestamp_ms\":null") != std::string::npos, "MQTT unknown UTC stays null");
+    require(mqtt.find(secret) == std::string::npos, "MQTT event redacts irrelevant private fields");
+}
+
+void test_mqtt_distinguishes_fingerprint_access_from_accepted_hub_gate_command()
+{
+    AuditRecord access = access_record();
+    AuditRecord hub;
+    hub.type = AuditType::Gate;
+    hub.result = AuditResultCode::Accepted;
+    hub.source = AuditSource::Hub;
+
+    const std::string access_mqtt = audit_event_mqtt_json(access);
+    const std::string hub_mqtt = audit_event_mqtt_json(hub);
+    require(access_mqtt.find("\"event\":\"access.granted\"") != std::string::npos,
+            "fingerprint recognition remains an access event");
+    require(hub_mqtt.find("\"event\":\"gate.accepted\"") != std::string::npos,
+            "hub gate acceptance remains distinct from fingerprint recognition");
+    require(hub_mqtt.find("passage") == std::string::npos,
+            "accepted gate command does not claim a physical passage without contact confirmation");
+}
+
 void test_door_fields_include_persisted_elapsed_time()
 {
     MemoryAuditStorage storage;
@@ -171,6 +202,8 @@ int main()
 {
     test_existing_access_fields_keep_their_wire_types();
     test_timestamp_is_additive_and_numeric_when_known();
+    test_mqtt_event_envelope_is_public_and_preserves_the_journal_id();
+    test_mqtt_distinguishes_fingerprint_access_from_accepted_hub_gate_command();
     test_door_fields_include_persisted_elapsed_time();
     test_gate_pulse_event_is_distinct();
     test_incomplete_ota_has_no_complete_image_digest();

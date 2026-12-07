@@ -31,6 +31,8 @@
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 
+#include <memory>
+
 namespace {
 
 constexpr char kLogTag[] = "board_check";
@@ -202,10 +204,11 @@ extern "C" void app_main()
     if (ntp_result != fg::StoreResult::Ok && ntp_result != fg::StoreResult::NotFound)
         ESP_LOGW(kLogTag, "NTP setting unavailable; using default NTP server");
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    fg::MqttSettings active_mqtt;
-    const fg::StoreResult mqtt_result = config.load_mqtt(&active_mqtt);
+    fg::MqttSettings loaded_mqtt;
+    const fg::StoreResult mqtt_result = config.load_mqtt(&loaded_mqtt);
     if (mqtt_result != fg::StoreResult::Ok && mqtt_result != fg::StoreResult::NotFound)
         ESP_LOGW(kLogTag, "MQTT settings unavailable; MQTT is disabled until a valid reboot");
+    const fg::MqttSettings active_mqtt = loaded_mqtt;
 #endif
     static fg::DoorSensor door_sensor(audit, config);
     door_sensor.start();
@@ -222,8 +225,8 @@ extern "C" void app_main()
     static device_mqtt::EspMqttPort mqtt_port;
     static device_mqtt::Client mqtt_client(mqtt_port);
     static device_mqtt::EspMqttWorker mqtt_worker;
-    static fg::MqttTransport mqtt_transport(mqtt_client, active_mqtt);
-    if (!mqtt_worker.start(mqtt_client) || !mqtt_transport.start())
+    static auto mqtt_transport = std::make_shared<fg::MqttTransport>(mqtt_client, active_mqtt);
+    if (!mqtt_worker.start(mqtt_client) || !mqtt_transport->start(audit))
         ESP_LOGW(kLogTag, "MQTT client unavailable; it will remain disabled until the next boot");
 #endif
     if (!time_service.start(ntp_server)) ESP_LOGE(kLogTag, "SNTP unavailable; audit UTC remains unknown until a future boot");
@@ -245,6 +248,9 @@ extern "C" void app_main()
     event_journal::NetworkTransitions network_events(kNetworkSettleMs, kNetworkEventIntervalMs);
     while (true) {
         if (network_result == ESP_OK) provisioning.poll();
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+        mqtt_transport->poll();
+#endif
         const auto now = static_cast<uint64_t>(esp_timer_get_time() / 1000);
         if (audit_ready && network_result == ESP_OK && now >= next_network_observation) {
             const auto state = provisioning.snapshot().status;

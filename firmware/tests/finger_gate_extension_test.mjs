@@ -13,10 +13,17 @@ class Element {
   set innerHTML(value) {
     assert.ok(!value.includes('<img'), 'project template contains no injected value');
     for (const match of value.matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1],new Element(match[1]));
+    nodes.get('fgMqtt').hidden=value.includes('id="fgMqtt" hidden');
     nodes.get('fgPulse').elements.milliseconds = new Element('milliseconds');
     nodes.get('fgDoor').elements.enabled = {checked:false};
     nodes.get('fgDoor').elements.contact = {value:'nc'};
     nodes.get('fgNtp').elements.server = new Element('server');
+    nodes.get('fgMqttForm').elements.enabled = {checked:false};
+    nodes.get('fgMqttForm').elements.host = new Element('host');
+    nodes.get('fgMqttForm').elements.port = new Element('port');
+    nodes.get('fgMqttForm').elements.username = new Element('username');
+    nodes.get('fgMqttForm').elements.password = new Element('password');
+    nodes.get('fgMqttForm').elements.topic_prefix = new Element('topic_prefix');
   }
 }
 const document={getElementById:id=>nodes.get(id),createElement:tag=>new Element(tag),activeElement:null};
@@ -31,6 +38,7 @@ const call=async(path,method,data)=>{
   if(path==='/api/status')return {door};
   if(path==='/api/ntp'&&method==='GET')return ntp;
   if(path==='/api/ntp'){ntp={server:data.server};return {reboot_required:true};}
+  if(path==='/api/mqtt')throw Error('MQTT is not compiled');
   if(path==='/api/door-sensor')return {command_id:12,command_boot_id:44};
   if(path==='/api/hub/token')return {token:'test-token'};
   return {};
@@ -55,6 +63,7 @@ await new Promise(resolve=>setImmediate(resolve));
 assert.match(messages.at(-1),/Contact settings applied/);
 assert.match(nodes.get('fgDoorStatus').textContent,/sensor ready.*storage available/);
 assert.equal(nodes.get('fgNtp').elements.server.value,'pool.ntp.org','NTP form loads the saved server');
+assert.equal(nodes.get('fgMqtt').hidden,true,'MQTT controls are hidden without the MQTT build endpoint');
 nodes.get('fgNtp').elements.server.value='time.example';
 await nodes.get('fgNtp').onsubmit({preventDefault(){},target:nodes.get('fgNtp')});
 assert.equal(JSON.stringify(calls.at(-1)),JSON.stringify({path:'/api/ntp',method:'POST',data:{server:'time.example'}}),'NTP form submits the server');
