@@ -40,6 +40,8 @@ public:
         for (size_t index = 0; index < published.size(); ++index)
             listener_->on_published(static_cast<int>(index + 1));
     }
+    void acknowledge(int message_id) { listener_->on_published(message_id); }
+    void deleted(int message_id) { listener_->on_deleted(message_id); }
 
     device_mqtt::Config config_;
     Listener* listener_ = nullptr;
@@ -241,6 +243,34 @@ void test_transient_disconnect_still_republishes_current_retained_state()
     require(published_count(port, "site/gate/availability") >= 2, "transient reconnect republishes availability");
     require(published_count(port, "site/gate/state") >= 2, "transient reconnect republishes current state");
 }
+
+void test_retained_state_retries_its_own_failed_publication_after_availability_delivers()
+{
+    MemoryAuditStorage storage;
+    AuditStore store(storage);
+    require(store.initialize() == AuditResult::Ok, "initialize journal");
+    AuditPublisher journal(store);
+    FakeMqttPort port;
+    device_mqtt::Client client(port);
+    auto transport = std::make_shared<MqttTransport>(client, MqttSettings{true, "broker", 1883, {}, {}, "site/gate"});
+
+    require(transport->start(journal), "start MQTT mapper");
+    client.run(1);
+    require(published_count(port, "site/gate/availability") == 1 && published_count(port, "site/gate/state") == 1,
+            "initial retained snapshots are bounded to one publication each");
+    port.acknowledge(1);
+    client.run(2);
+    transport->poll();
+    require(published_count(port, "site/gate/availability") == 1 && published_count(port, "site/gate/state") == 1,
+            "availability completion does not clear or requeue state");
+    port.deleted(2);
+    client.run(3);
+    transport->poll();
+    client.run(4);
+
+    require(published_count(port, "site/gate/availability") == 1, "delivered availability is not retried");
+    require(published_count(port, "site/gate/state") == 2, "deleted state is retried with a bounded snapshot");
+}
 }
 
 int main()
@@ -251,5 +281,6 @@ int main()
     test_journal_clear_resubscribes_from_application_polling();
     test_reconnect_retries_coalesced_retained_state_after_delivery_pressure();
     test_transient_disconnect_still_republishes_current_retained_state();
+    test_retained_state_retries_its_own_failed_publication_after_availability_delivers();
     return EXIT_SUCCESS;
 }

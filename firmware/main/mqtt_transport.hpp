@@ -34,8 +34,7 @@ private:
         std::string payload;
         bool pending = false;
         bool inflight = false;
-        uint32_t delivered = 0;
-        uint32_t dropped = 0;
+        uint32_t correlation = 0;
     };
 
     device_mqtt::Client& client_;
@@ -44,6 +43,7 @@ private:
     std::atomic<bool> resubscribe_{false};
     bool connected_ = false;
     uint64_t connection_generation_ = 0;
+    uint32_t next_correlation_ = 1;
     RetainedSnapshot availability_;
     RetainedSnapshot state_;
 };

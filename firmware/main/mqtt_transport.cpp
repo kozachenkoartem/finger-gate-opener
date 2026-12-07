@@ -66,6 +66,7 @@ void MqttTransport::poll()
         availability_.payload = "online";
         availability_.pending = true;
         availability_.inflight = false;
+        availability_.correlation = 0;
         update_retained_state(diagnostics.connected);
     } else if (diagnostics.connected != connected_) {
         update_retained_state(diagnostics.connected);
@@ -90,24 +91,31 @@ void MqttTransport::update_retained_state(bool connected)
                      ",\"dropped\":" + std::to_string(dropped_count()) + "}";
     state_.pending = true;
     state_.inflight = false;
+    state_.correlation = 0;
 }
 
 void MqttTransport::flush_retained()
 {
-    const auto diagnostics = client_.diagnostics();
     for (auto* snapshot : {&availability_, &state_}) {
-        if (snapshot->inflight && diagnostics.dropped > snapshot->dropped) {
-            snapshot->inflight = false;
-            snapshot->pending = true;
-        } else if (snapshot->inflight && diagnostics.delivered > snapshot->delivered) {
-            snapshot->inflight = false;
-            snapshot->pending = false;
+        if (snapshot->inflight) {
+            const auto completion = client_.completion(snapshot->correlation);
+            if (completion == device_mqtt::Completion::Delivered) {
+                snapshot->inflight = false;
+                snapshot->pending = false;
+            } else if (completion == device_mqtt::Completion::Dropped) {
+                snapshot->inflight = false;
+                snapshot->pending = true;
+                snapshot->correlation = 0;
+            }
         }
         if (!snapshot->pending || snapshot->inflight) continue;
-        if (client_.publish({snapshot->topic, snapshot->payload, true, 1}) != device_mqtt::PublishResult::Accepted) continue;
+        snapshot->correlation = next_correlation_++;
+        if (!next_correlation_) ++next_correlation_;
+        if (client_.publish({snapshot->topic, snapshot->payload, true, 1, snapshot->correlation}) != device_mqtt::PublishResult::Accepted) {
+            snapshot->correlation = 0;
+            continue;
+        }
         snapshot->inflight = true;
-        snapshot->delivered = diagnostics.delivered;
-        snapshot->dropped = diagnostics.dropped;
     }
 }
 
