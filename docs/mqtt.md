@@ -20,6 +20,15 @@ journal. MQTT is not a control plane: it subscribes to no topics and cannot
 open the gate, change configuration, or administer the device. The existing
 Hub HTTPS API remains the documented remote gate-command interface.
 
+Use a clean build directory for each transport. The early CMake selector must
+match the Kconfig defaults passed in the same command:
+
+```sh
+idf.py -C firmware -B build-mqtt -DSDKCONFIG=build-mqtt/sdkconfig -DFG_EVENT_TRANSPORT=MQTT -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.mqtt' build
+idf.py -C firmware -B build-sse -DSDKCONFIG=build-sse/sdkconfig -DFG_EVENT_TRANSPORT=SSE -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.sse' build
+idf.py -C firmware -B build-none -DSDKCONFIG=build-none/sdkconfig -DFG_EVENT_TRANSPORT=NONE -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.none' build
+```
+
 ## Broker And ACL
 
 Run the broker in the same trusted LAN or a firewall-isolated trusted zone. Use
