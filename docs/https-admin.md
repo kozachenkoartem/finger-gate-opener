@@ -1,227 +1,221 @@
-# HTTPS-администрирование
+# HTTPS administration
 
-Реализована основа Tasks 6–7 общего плана: вход, обязательная смена начального
-пароля, сессии, CSRF, статус сети и защищённая первоначальная настройка Wi-Fi.
-Управление отпечатками и индикатор открывания описаны в
-[`fingerprint-access.md`](fingerprint-access.md), recovery AP и смена сети —
-в [`network-recovery.md`](network-recovery.md). Настройка длительности реле
-и постоянный журнал аудита описаны в общем плане и
+The foundation of Tasks 6–7 of the overall plan is implemented: login, mandatory
+initial password change, sessions, CSRF, network status and protected initial
+Wi-Fi setup. Fingerprint management and the opening indicator are described in
+[`fingerprint-access.md`](fingerprint-access.md); recovery AP and network
+changes are in [`network-recovery.md`](network-recovery.md). Relay pulse duration
+and the persistent audit journal are described in the overall plan and
 [`hub-api.md`](hub-api.md).
 
-## Доступ
+## Access
 
-- В локальной сети: `https://finger-gate-XXXX.local/` либо `https://<STA-IP>/`.
-- В первоначальном AP: `https://192.168.4.1/`. Первоначальная настройка и
-  recovery доступны только через защищённую HTTPS-панель на порту 443;
-  plaintext HTTP listener provisioning удалён.
-- Первые credentials: `admin` / `admin`. До замены пароля недоступны даже
-  защищённый статус и настройка Wi-Fi. Новый пароль: 12–128 байт UTF-8.
-- После замены пароля все сессии завершаются; требуется повторный вход.
-- До входа видна только форма авторизации. После входа общая панель содержит
-  разделы сети, прошивки, журнала и учётной записи; функции калитки находятся
-  в разделе устройства.
-- Сертификат самоподписанный: при первом открытии браузер потребует явно
-  подтвердить доверие сертификату устройства. Для IP и `.local` это отдельные
-  адреса браузера. Сертификат содержит DNS SAN `finger-gate-XXXX.local`.
+- On the LAN: `https://finger-gate-XXXX.local/` or `https://<STA-IP>/`.
+- On the initial AP: `https://192.168.4.1/`. Initial setup and recovery are
+  available only through the protected HTTPS portal on port 443; the plaintext
+  HTTP provisioning listener was removed.
+- Initial credentials: `admin` / `admin`. Protected status and Wi-Fi setup are
+  unavailable until the password is changed. The new password is 12–128 UTF-8 bytes.
+- Changing the password ends all sessions; sign in again.
+- Before login only the login form is shown. After login the shared portal has
+  network, firmware, journal and account sections; gate functions are under Device.
+- The certificate is self-signed: the browser requires explicit trust on first
+  access. IP and `.local` are separate browser addresses. The certificate has
+  DNS SAN `finger-gate-XXXX.local`.
 
-Для каждой платы генерируется собственная пара P-256 ключ/сертификат, сохраняемая
-одной NVS-записью. Исходники и бинарник не содержат общего приватного ключа.
-При перезагрузке сертификат сохраняется; испорченная запись не заменяется молча.
-Заявленный срок сертификата: 2024–2049. Закрытый ключ находится в обычном NVS;
-защита flash от физического чтения этим этапом не добавляется.
+Each board generates its own P-256 key/certificate pair stored in one NVS
+record. Source and binaries contain no shared private key. The certificate
+survives reboot; a corrupt record is not silently replaced. The stated certificate
+validity is 2024–2049. The private key is in ordinary NVS; this stage does not
+add flash protection against physical readout.
 
-## Контракт API
+## API contract
 
-Все перечисленные API администратора обслуживаются TLS-сервером на порту 443.
-Ниже описан API администратора на cookie-сессии. Отдельный versioned API Atlas
-использует Bearer-токен, не принимает cookie или CSRF-заголовки и доступен только
-для доверенного хаба в LAN; его REST-маршруты остаются на порту 443, а SSE
-доступен только по `https://<host>:8443/api/v1/events/stream`. Оба HTTPS-сервера
-используют одну TLS-идентичность устройства. Контракт приведён в
+All listed administrator APIs are served by the TLS server on port 443. The
+administrator API below uses a cookie session. The separate versioned Atlas API
+uses a bearer token, rejects cookies and CSRF headers and is available only to
+a trusted LAN hub; its REST routes remain on port 443, while SSE is available only
+at `https://<host>:8443/api/v1/events/stream`. Both HTTPS servers use the same
+device TLS identity. The contract is described in
 [`hub-api.md`](hub-api.md).
 
-| Метод/путь | Назначение |
+| Method/path | Purpose |
 | --- | --- |
-| `POST /api/login` | JSON `username`, `password`; устанавливает cookie |
-| `GET /api/session` | CSRF-токен и `password_change_required` |
-| `POST /api/password` | JSON `new_password`; завершает все сессии |
-| `POST /api/logout` | JSON `{}`; завершает текущую сессию |
-| `GET /api/status` | Статус устройства и адреса без секретов |
-| `GET /api/ntp` | Сохранённый NTP server |
-| `POST /api/ntp` | JSON `server`; сохраняет NTP server и возвращает `reboot_required` |
-| `GET /api/mqtt` | MQTT-сборка: сохранённая boot-конфигурация без пароля и runtime diagnostics |
-| `POST /api/mqtt` | MQTT-сборка: сохранить настройки MQTT и безопасно перезагрузить устройство |
-| `POST /api/wifi` | JSON `ssid`, `password`; в первоначальном или recovery AP |
-| `POST /api/acknowledge` | JSON `{}`; закрывает AP после отправки ответа |
-| `POST /api/network/recovery` | JSON `{}`; временный AP для смены сети |
-| `POST /api/network/ap-password` | JSON `password`; индивидуальный пароль AP |
-| `POST /api/hub/token` | JSON `{}`; создать или ротировать token Atlas, вернуть один раз |
-| `DELETE /api/hub/token` | Отозвать token Atlas |
-| `GET /api/audit` | Просмотр постоянного журнала администратора |
-| `GET /api/device/events?after=<epoch:sequence>` | Постраничный журнал общей панели, до 32 событий |
-| `GET /api/device/events?before=<epoch:sequence>` | Журнал от новых записей к старым; `0:0` начинает с последней записи |
-| `POST /api/audit/clear` | JSON `{}`; очистить постоянный журнал |
-| `POST /api/door-sensor` | JSON `enabled` (`true`/`false`) и `contact` (`nc`/`no`); поставить изменение датчика калитки в очередь |
-| `GET /api/ota` | Текущая версия, выбранный и работающий слот и состояние OTA |
-| `POST /api/ota/baseline` | Подтверждение текущего USB-образа перед первым OTA |
-| `POST /api/ota/upload` | Загрузка raw `.bin` через домашнюю сеть или AP; `Content-Type: application/octet-stream` |
+| `POST /api/login` | JSON `username`, `password`; sets cookie |
+| `GET /api/session` | CSRF token and `password_change_required` |
+| `POST /api/password` | JSON `new_password`; ends all sessions |
+| `POST /api/logout` | JSON `{}`; ends current session |
+| `GET /api/status` | Device status and addresses without secrets |
+| `GET /api/ntp` | Saved NTP server |
+| `POST /api/ntp` | JSON `server`; saves NTP server and returns `reboot_required` |
+| `GET /api/mqtt` | MQTT build: saved boot configuration without password and runtime diagnostics |
+| `POST /api/mqtt` | MQTT build: save MQTT settings and safely reboot |
+| `POST /api/wifi` | JSON `ssid`, `password`; on initial or recovery AP |
+| `POST /api/acknowledge` | JSON `{}`; close AP after sending the response |
+| `POST /api/network/recovery` | JSON `{}`; temporary AP for network changes |
+| `POST /api/network/ap-password` | JSON `password`; individual AP password |
+| `POST /api/hub/token` | JSON `{}`; create or rotate Atlas token, returned once |
+| `DELETE /api/hub/token` | Revoke Atlas token |
+| `GET /api/audit` | Read persistent administrator journal |
+| `GET /api/device/events?after=<epoch:sequence>` | Paginated common portal journal, up to 32 events |
+| `GET /api/device/events?before=<epoch:sequence>` | Newest-to-oldest journal; `0:0` starts at the latest record |
+| `POST /api/audit/clear` | JSON `{}`; clear the persistent journal |
+| `POST /api/door-sensor` | JSON `enabled` (`true`/`false`) and `contact` (`nc`/`no`); queue gate sensor change |
+| `GET /api/ota` | Current version, selected and running slots, and OTA state |
+| `POST /api/ota/baseline` | Confirm current USB image before first OTA |
+| `POST /api/ota/upload` | Upload raw `.bin` over the home network or AP; `Content-Type: application/octet-stream` |
 
-Кроме login все API требуют cookie; POST и DELETE также требуют `X-CSRF-Token`
-и проверку источника запроса.
-Во время обязательной замены пароля разрешены только session/password/logout.
-Cookie: `__Host-fg_session`, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`.
+All APIs except login require a cookie; POST and DELETE also require
+`X-CSRF-Token` and origin validation. During a mandatory password change only
+session/password/logout are permitted. Cookie: `__Host-fg_session`, `Secure`,
+`HttpOnly`, `SameSite=Strict`, `Path=/`.
 
-`/api/mqtt` существует только в MQTT-сборке: в SSE- и None-сборках маршрут не
-регистрируется. Пароль брокера никогда не возвращается; поле
-`password_configured` сообщает только наличие сохранённого пароля. При POST
-отсутствующее поле `password` сохраняет прежнее значение, а пустая строка
-очищает его. Принятые настройки сохраняются для следующей загрузки и возвращают
-`202 {"reboot_required":true}`; после отправки ответа устройство автоматически
-выполняет безопасную перезагрузку. Подробнее о валидации, TCP без TLS, broker ACL
-и MQTT topics: [`mqtt.md`](mqtt.md).
+`/api/mqtt` exists only in MQTT builds; SSE and None builds do not register the
+route. The broker password is never returned; `password_configured` only reports
+whether one is saved. In POST, omitting `password` preserves it; an empty string
+clears it. Accepted settings are saved for the next boot and return
+`202 {"reboot_required":true}`; after sending the response the device performs a
+safe reboot. See [`mqtt.md`](mqtt.md) for validation, TCP without TLS, broker ACLs
+and MQTT topics.
 
-Успешный `POST /api/ntp` также сохраняет настройку только для следующей
-загрузки, возвращает `202 {"reboot_required":true}` и автоматически планирует
-ту же безопасную перезагрузку после отправки ответа. Пока перезагрузка ожидает,
-следующий POST MQTT или NTP отклоняется как конфликтующий; текущий SNTP service
-не меняется до следующей загрузки.
+A successful `POST /api/ntp` likewise saves settings for the next boot, returns
+`202 {"reboot_required":true}` and schedules the same safe reboot after the
+response. While reboot is pending, another MQTT or NTP POST is rejected as a
+conflict; the running SNTP service remains unchanged until the next boot.
 
-Журнал в панели показывает описание события, источник, UTC-время при наличии
-синхронизации или время с момента соответствующего запуска. Подробные коды OTA
-различают наблюдаемые причины ошибок; если причину после перезагрузки установить
-нельзя, она отображается как неизвестная. Неизвестные коды остаются видимыми.
-При запуске записывается причина сброса, если её сообщает ESP-IDF; факт и момент
-предыдущей потери питания по одному запуску не устанавливаются. Устойчивые
-потеря и восстановление связи записываются с задержкой 10 секунд и ограничением
-частоты одним событием за 60 секунд; эти интервалы требуют стендовой проверки.
-JSON ограничен 1024 байтами; OTA upload использует отдельный потоковый обработчик.
-Неизвестные/дублированные поля, вложенные объекты,
-массивы, неполный JSON и NUL отвергаются. Пароль проверяется через
-PBKDF2-HMAC-SHA256, 60000 итераций и индивидуальную 16-байтовую соль.
-Сравнение проверочных хешей и токенов — constant-time.
+The portal journal displays event description, source and UTC when synchronized,
+or time since the corresponding boot. Detailed OTA codes distinguish observable
+failure causes; a cause that cannot be determined after reboot is displayed as
+unknown. Unknown codes remain visible. At startup, the reset reason is recorded
+when ESP-IDF reports it; one boot does not establish whether or when previous
+power loss occurred. Stable connection loss and recovery are recorded after a
+10-second delay and limited to one event per 60 seconds; these intervals require
+bench testing. JSON is limited to 1024 bytes; OTA upload uses a separate streaming
+handler. Unknown/duplicate fields, nested objects, arrays, incomplete JSON and
+NUL are rejected. Password verification uses PBKDF2-HMAC-SHA256, 60000 iterations
+and an individual 16-byte salt. Verifier hashes and tokens are compared in
+constant time.
 
-До четырёх сессий: 15 минут без запросов либо 8 часов абсолютного времени.
-Пять неверных входов блокируют вход на 60 секунд. Сессии и счётчик блокировки
-хранятся в RAM, пароль — в NVS. Результаты входа/смены пароля/настройки сети
-пишутся в serial log без credentials; постоянный аудит относится к Task 8.
+Up to four sessions: 15 minutes without requests or eight hours absolute lifetime.
+Five failed logins block login for 60 seconds. Sessions and lockout counters are
+in RAM; the password is in NVS. Login/password change/network setup outcomes are
+written to the serial log without credentials; persistent audit belongs to Task 8.
 
-Wi-Fi credentials сохраняются только после получения STA IP. AP закрывается
-после подтверждения либо через пять минут после успешного подключения.
-Обычный разрыв STA вызывает повторное подключение, не открывая AP.
-mDNS объявляет только действующий `_https._tcp:443`.
+Wi-Fi credentials are saved only after obtaining a STA IP. The AP closes after
+confirmation or five minutes after successful connection. An ordinary STA
+disconnect triggers reconnection without opening an AP. mDNS advertises only the
+active `_https._tcp:443` service.
 
-## Локальное OTA
+## Local OTA
 
-OTA требует предварительной USB-установки bootloader с поддержкой rollback и
-совместимой firmware. Откройте панель по адресу устройства в домашней сети или
-подключитесь к его защищённой AP и откройте `https://192.168.4.1/`. Войдите,
-проверьте состояние текущего слота и при первом запуске после USB-миграции
-выберите **Confirm USB baseline**. Это действие записывает OTA metadata для
-текущего образа; при потере питания во время операции может потребоваться
-повторная USB-прошивка. Затем выберите доверенный `.bin` и загрузите его.
-До подтверждения baseline загрузка нового образа отвергается.
-Во время загрузки действующий сетевой режим сохраняется, автоматические
-переключения сети откладываются. При разрыве загрузка прерывается, а затем
-устройство повторяет подключение к сохранённой сети. Порт 443 занят загрузкой, поэтому другие
-запросы могут ожидать её окончания. Индикатор показывает только переданные
-телефоном байты, а не завершение проверки образа.
+OTA requires a rollback-capable bootloader and compatible firmware previously
+installed over USB. Open the device portal on the home network, or connect to its
+protected AP and open `https://192.168.4.1/`. Sign in, check the current slot and,
+on the first boot after USB migration, select **Confirm USB baseline**. This
+writes OTA metadata for the current image; power loss during the operation may
+require reflashing over USB. Then select and upload a trusted `.bin`. New images
+are rejected until the baseline is confirmed.
 
-Загрузка ограничена размером слота `0x1d0000`, общим временем пять минут и
-десятью секундами без прогресса. Успешный выбор образа вызывает перезагрузку;
-если связь прервалась, результат неизвестен до повторного подключения и
-проверки версии и статуса. Загрузка требует действующей сессии администратора и
-CSRF-токена; отдельная подпись образа не проверяется, поэтому используйте только
-доверенные файлы. Pending-образ подтверждается после проверки критических служб;
-при сбросе до подтверждения bootloader с поддержкой rollback может вернуть
-предыдущий образ. Процесс и rollback должны быть проверены на стенде.
+During upload the current network mode is retained and automatic network
+transitions are deferred. A disconnect aborts the upload; afterward the device
+reconnects to the saved network. Port 443 is occupied by the upload, so other
+requests may wait until it finishes. The indicator shows bytes sent by the phone,
+not completion of image validation.
 
-## Hub-токен и аудит
+Upload is limited to the `0x1d0000` slot size, five minutes total and ten seconds
+without progress. Successful image selection triggers reboot; if the connection
+is lost, the outcome remains unknown until reconnection and version/status
+inspection. Upload requires a valid administrator session and CSRF token; no
+separate image signature is checked, so use trusted files only. A pending image
+is confirmed after critical services are checked; a reset before confirmation
+may cause a rollback-capable bootloader to restore the previous image. The process
+and rollback must be bench-tested.
 
-Аутентифицированный администратор создаёт, ротирует или отзывает единственный
-токен Atlas в HTTPS-панели. Создание и ротация показывают значение ровно один
-раз; интерфейс никогда не показывает существующий токен. Atlas использует
-сертификат устройства только с pinning и обращается к API исключительно по
-HTTPS в локальной сети. Для firewall разрешите Atlas TCP 443 и 8443 к устройству;
-не публикуйте эти порты в Internet. Порт 443 допускает до двух общих клиентских
-сокетов для UI, административного API и Hub REST и остаётся независимым от
-отдельного единственного SSE-сокета на 8443. Токен предоставляет лишь чтение
-статуса и событий, а также запрос открытия калитки; административных прав он не
-даёт.
+## Hub token and audit
 
-При ротации или отзыве активная SSE-подписка Atlas закрывается. Отзыв отменяет
-принятые команды открытия, которые ещё не начали выполняться, но не прерывает
-уже начатый импульс. Полный REST/SSE-контракт, cursor reset `409`, гарантия
-at-most-once для gate-команд и правила конфиденциальности аудита приведены в
+An authenticated administrator creates, rotates or revokes the sole Atlas token
+in the HTTPS portal. Creation and rotation display it exactly once; the interface
+never displays an existing token. Atlas pins the device certificate and accesses
+the API only over HTTPS on the LAN. Allow Atlas TCP 443 and 8443 to the device in
+the firewall; do not expose these ports to the Internet. Port 443 allows up to
+two shared client sockets for UI, administrator API and Hub REST, independent of
+the separate single SSE socket on 8443. The token grants only status/event read
+and gate-open requests, not administrator rights.
+
+Rotation or revocation closes an active Atlas SSE subscription. Revocation cancels
+accepted open commands that have not started, but does not interrupt an ongoing
+pulse. The full REST/SSE contract, `409` cursor reset, at-most-once gate command
+guarantee and audit privacy rules are in
 [`hub-api.md`](hub-api.md).
 
-Audit-раздел добавляется только USB-миграцией partition table, не OTA. Перед
-миграцией необходимо сохранить NVS backup: потеря питания может потребовать
-serial recovery, а резервная копия содержит чувствительные данные и не должна
-публиковаться.
+The audit partition is added only by USB partition-table migration, not OTA.
+Back up NVS before migration: power loss may require serial recovery, and the
+backup contains sensitive data and must not be published.
 
-## Проверено на устройстве 2026-11-03
+## Verified on device on 2026-11-03
 
-Прошивка `122a1a9`, ESP32-C3, `/dev/ttyACM197`; NVS и partition table layout
-сохранены. Сборка использует `-Os`, образ 0xe9580 байт помещается в app-раздел
-0x100000. Host CTest: 8/8.
+Firmware `122a1a9`, ESP32-C3, `/dev/ttyACM197`; NVS and partition-table layout
+were preserved. The build uses `-Os`; the 0xe9580-byte image fits in the
+0x100000 app partition. Host CTest: 8/8.
 
-На реальной плате подтверждены:
+Confirmed on the board:
 
-- загрузка сохранённого Wi-Fi и STA IP `192.168.1.193`;
-- HTTPS `/` по IP и `finger-gate-a31d.local`: HTTP 200;
-- `/api/status` без cookie: 401;
-- login `admin/admin`: 200 и все обязательные cookie-флаги;
-- session сообщает обязательную замену пароля; status и Wi-Fi до замены: 403;
-- замена пароля без CSRF: 403;
-- logout с CSRF: 200, старая сессия затем даёт 401;
-- 1024 вложенные открывающие скобки на login: 400, сервер продолжает работать;
-- после дополнительной перезагрузки повторены эти проверки; SHA256 сертификата
-  не изменился. Пароль администратора и Wi-Fi credentials проверками не менялись.
+- Saved Wi-Fi connection and STA IP `192.168.1.193`.
+- HTTPS `/` over IP and `finger-gate-a31d.local`: HTTP 200.
+- `/api/status` without a cookie: 401.
+- Login `admin/admin`: 200 and all required cookie flags.
+- Session reports mandatory password change; status and Wi-Fi before change: 403.
+- Password change without CSRF: 403.
+- Logout with CSRF: 200; the old session then returns 401.
+- 1024 nested opening brackets at login: 400; the server continues working.
+- These checks were repeated after another reboot; the certificate SHA256 did
+  not change. The checks did not change administrator or Wi-Fi credentials.
 
-Визуальная индикация и полный AP→STA сценарий этой версии ещё требуют ручной
-приёмки. Сохранённую конфигурацию ради этого автоматически не стирали.
+Visual indication and the full AP→STA scenario of this version still required
+manual acceptance. The saved configuration was not automatically erased for it.
 
-Дополнительно подтверждено пользователем: пароль администратора заменён через
-веб-интерфейс; после полного отключения и повторного включения питания вход
-с новым паролем успешен. Отказ старого пароля, отсутствие AP и индикация этим
-сообщением отдельно не подтверждены.
+The user additionally confirmed changing the administrator password through the
+web interface and successfully logging in with the new password after a full
+power cycle. Rejection of the old password, absence of AP and the indicator were
+not separately confirmed by that report.
 
-## Что проверить вручную сейчас
+## Manual checks
 
-1. Открыть `https://192.168.1.193/` и подтвердить сертификат устройства.
-2. Войти `admin/admin`: интерфейс должен предложить обязательную замену пароля.
-3. Задать свой пароль длиной от 12 байт; повторно войти с ним.
-4. Проверить страницу статуса: STA IP, hostname, AP off. Кольцо — постоянно синее.
-5. Выйти: доступ к статусу без входа закрыт.
-6. Перезагрузить плату. AP не появляется; новый пароль сохраняется; старый
-   `admin` больше не подходит. HTTPS доступен по IP и `.local`.
+1. Open `https://192.168.1.193/` and trust the device certificate.
+2. Log in with `admin/admin`: the interface should require a password change.
+3. Set a password of at least 12 bytes and log in again with it.
+4. Check status: STA IP, hostname, AP off. The ring is solid blue.
+5. Log out: status access without login is denied.
+6. Reboot the board. The AP does not appear; the new password persists and the
+   old `admin` password no longer works. HTTPS is available over IP and `.local`.
 
-Полную AP-проверку проводить отдельно при намеренном сбросе только Wi-Fi
-конфигурации: вход и замена пароля → неверная сеть/три красные/возврат к AP →
-верная сеть/жёлтый/три зелёные/постоянный синий → статус с IP → подтверждение →
-AP закрыт, HTTPS STA остаётся доступен. Отдельно проверить пятиминутный timeout.
+Perform the full AP test separately when intentionally resetting only Wi-Fi
+configuration: login and password change → incorrect network/three red flashes/
+return to AP → correct network/yellow/three green/solid blue → status with IP →
+confirmation → AP closed while HTTPS on STA remains available. Separately test
+the five-minute timeout.
 
-## Реле, датчик и время
+## Relay, sensor and time
 
-`POST /api/door-sensor` возвращает `202` только для принятой в очередь команды;
-это не подтверждает сохранение или применение. Проверяйте поле `door` в
-`GET /api/status`: оно содержит активные `enabled`/`contact`, `state`, готовность,
-ошибку хранилища, счётчик незафиксированных событий и квитанции команд. Контакт
-только сообщает физическое движение и никогда не разрешает и не запрещает доступ.
+`POST /api/door-sensor` returns `202` only for queue admission; it does not
+confirm persistence or application. Check the `door` field in `GET /api/status`:
+it contains active `enabled`/`contact`, `state`, readiness, storage error,
+unrecorded-event count and command receipts. The contact only reports physical
+movement and never grants or denies access.
 
-Поле `time` статуса содержит доступность SNTP, `synchronized` и
-`last_sync_age_ms`. До первой синхронизации текущей загрузки UTC неизвестен;
-доступ, cooldown, debounce и реле от синхронизации не зависят. Полный контракт
-событий, UTC и стендовая процедура приведены в
-[`hub-api.md`](hub-api.md) и [`relay-door-sensor.md`](relay-door-sensor.md).
-NTP server по умолчанию `pool.ntp.org`; допускаются hostname или IP длиной до
-253 ASCII-символов. Изменение в разделе устройства сохраняется, но применяется
-только после безопасной перезагрузки и не меняет действующий SNTP service.
+The `time` status field includes SNTP availability, `synchronized` and
+`last_sync_age_ms`. UTC is unknown until the first synchronization of the current
+boot; access, cooldown, debounce and relay operation do not depend on it. The
+full event and UTC contract and bench procedure are in
+[`hub-api.md`](hub-api.md) and [`relay-door-sensor.md`](relay-door-sensor.md).
+The default NTP server is `pool.ntp.org`; hostnames or IPs up to 253 ASCII
+characters are allowed. A change in the device section is saved but applied only
+after a safe reboot and does not change the running SNTP service.
 
-## Host-тесты
+## Host tests
 
-Нужны CMake, C/C++ compiler, OpenSSL development headers и исходники ESP-IDF
-(используется тот же cJSON, что и в прошивке):
+CMake, a C/C++ compiler, OpenSSL development headers and ESP-IDF source are
+required (the same cJSON as in the firmware is used):
 
 ```sh
 . ~/esp/esp-idf-v5.5.3/export.sh

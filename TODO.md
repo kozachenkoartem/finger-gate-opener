@@ -1,27 +1,26 @@
-# Планы на будущее
+# Future plans
 
-## Автоматические интеграционные тесты OTA
+## Automated OTA integration tests
 
-Основные сценарии OTA, включая обрыв загрузки и rollback, проверены на тестовой
-плате и в host-тестах с подменой платформенных зависимостей:
+The main OTA scenarios, including interrupted uploads and rollback, have been
+tested on a test board and in host tests with substituted platform dependencies:
 
-- [x] Проверить взаимодействие `Provisioning` с сетевым автоматом во время OTA:
-  блокировку сетевых переходов и закрытия AP, обработку отложенных событий и
-  восстановление подключения после обрыва.
-- [x] Проверить конкуренцию за OTA-блокировку: сетевые команды, таймаут и отмену
-  получения блокировки, а также сохранение оставшегося времени работы AP.
-- [x] Проверить HTTP-загрузку с подменой соединения и flash: очистку после ошибок,
-  порядок освобождения блокировки и её удержание до перезагрузки после выбора
-  образа.
-- [x] Проверить через OTA-обработчики отсутствие и истечение сессии, неверный
-  CSRF-токен и запрет межсайтовых запросов.
+- [x] Test `Provisioning` interaction with the network state machine during OTA:
+  blocking network transitions and AP closure, processing deferred events and
+  reconnecting after interruption.
+- [x] Test OTA hold contention: network commands, acquisition timeout and
+  cancellation, and preservation of the remaining AP lifetime.
+- [x] Test HTTP upload with substituted connection and flash: cleanup after
+  errors, hold release order and retaining the hold until reboot after selection.
+- [x] Test missing and expired sessions, an invalid CSRF token and cross-site
+  request rejection through the OTA handlers.
 
-## Переиспользуемые компоненты
+## Reusable components
 
-- [x] Вынести общий журнал событий и каталог общих событий в подмодуль;
-  проектные события Finger Gate остаются в этом репозитории.
-- [x] Вынести сервис времени и синхронизацию SNTP в общий подмодуль.
-- [x] Выделить компоненты OTA, настройки сети и авторизации для других проектов
-  на ESP32.
-- [x] Вынести постоянное хранение, TLS и общий веб-контур; проверить пример
-  ESP32-C3 с восстановлением настроек и OTA.
+- [x] Extract the common event journal and event catalog into the submodule;
+  Finger Gate-specific events remain in this repository.
+- [x] Extract the time service and SNTP synchronization into the shared submodule.
+- [x] Extract OTA, network configuration and authentication components for other
+  ESP32 projects.
+- [x] Extract persistent storage, TLS and the shared web layer; test an ESP32-C3
+  example with settings recovery and OTA.

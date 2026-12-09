@@ -1,102 +1,101 @@
-# Recovery AP и смена Wi-Fi
+# Recovery AP and changing Wi-Fi
 
-## Назначение
+## Purpose
 
-Из HTTPS-панели администратор может временно открыть `FingerGate-XXXX`,
-подключиться к нему и сменить домашнюю сеть платы без USB и сброса NVS.
-Пароль администратора и зарегистрированные отпечатки при этом не меняются.
+From the HTTPS portal, an administrator can temporarily open `FingerGate-XXXX`,
+connect to it and change the board's home network without USB or an NVS reset.
+The administrator password and enrolled fingerprints are unchanged.
 
-Есть три независимых секрета: пароль администратора, пароль подключения платы
-к выбранному Wi-Fi и пароль её собственной точки доступа FingerGate.
-Изменение одного не заменяет остальные.
+Three independent secrets are used: the administrator password, the password
+for the selected Wi-Fi network and the device's FingerGate AP password. Changing
+one does not replace the others.
 
-Сетевой автомат и драйвер Wi-Fi находятся в общем компоненте `device_network`.
-Настройки NVS остаются в Finger Gate через адаптер; подсветка датчика получает
-только уведомления о состоянии сети и не является зависимостью компонента.
+The network state machine and Wi-Fi driver are in the shared `device_network`
+component. NVS settings remain in Finger Gate through an adapter; sensor lighting
+receives only network state notifications and is not a component dependency.
 
-## Правила работы
+## Behavior
 
-- **Open recovery AP (5 minutes)** открывает WPA2 AP по адресу `192.168.4.1`.
-  Повторное открытие активного AP не продлевает окно.
-- Пароль AP по умолчанию — `fingergate`. В **Save AP password** можно задать
-  индивидуальный пароль: 8–63 печатных ASCII-символа. Он сохраняется в NVS и не
-  возвращается через API. Изменение разрешено только при выключенном AP.
-- Новый пароль AP применяется до его объявления. Если пароль изменён, первое
-  последующее открытие recovery AP кратко перезапустит Wi-Fi радио и подключение
-  STA. Локальное распознавание и GPIO8 продолжают работать в своей задаче.
-- Новая сеть проверяется до 30 секунд. До получения подтверждённого STA IP и
-  успешной фиксации настроек прежние credentials остаются принятыми.
-- При неверном пароле, таймауте, потере событий или ошибке сохранения плата
-  возвращается к прежней сети. В статусе остаётся `last_trial: failed`.
-- Пятиминутный recovery AP закрывается и при неудачной попытке/восстановлении.
-  Закрытие AP не отменяет безопасное восстановление STA. Ошибка закрытия видна
-  как `ap_closing` и повторяется с секундной паузой.
-- **Finish setup and close AP** закрывает AP после отправки ответа, не дожидаясь
-  полного окна. Для этого должна работать STA, без незавершённой проверки сети.
-- Первоначальный AP устройства без credentials не имеет recovery-таймаута до
-  первой успешной настройки; после неё закрывается по подтверждению либо через
-  пять минут. Обычный разрыв STA никогда сам не открывает AP.
+- **Open recovery AP (5 minutes)** opens a WPA2 AP at `192.168.4.1`. Opening an
+  already active AP does not extend the window.
+- The default AP password is `fingergate`. Use **Save AP password** to set an
+  individual password of 8–63 printable ASCII characters. It is stored in NVS
+  and not returned by the API. Changes are allowed only while the AP is off.
+- The new AP password is applied before advertisement. After a password change,
+  the next recovery AP opening briefly restarts the Wi-Fi radio and STA
+  connection. Local recognition and GPIO8 continue in their own task.
+- A new network is tested for up to 30 seconds. Previous credentials remain
+  accepted until a confirmed STA IP and successful settings commit.
+- On an incorrect password, timeout, lost events or storage error, the board
+  returns to the previous network. Status retains `last_trial: failed`.
+- The five-minute recovery AP also closes during a failed trial or recovery.
+  Closing it does not cancel safe STA recovery. A close error appears as
+  `ap_closing` and is retried at one-second intervals.
+- **Finish setup and close AP** closes the AP after sending the response without
+  waiting for the full window. STA must be connected and no trial may be pending.
+- The initial AP on a device without credentials has no recovery timeout until
+  the first successful setup; afterward it closes on confirmation or after five
+  minutes. An ordinary STA disconnect never opens the AP by itself.
 
-ESP32 использует одно Wi-Fi радио: смена канала при подключении к другой сети
-может кратко отключить AP-клиента. Следует повторно подключиться к FingerGate
-и открыть `https://192.168.4.1/` для проверки результата. HTTP на AP содержит
-только ссылку на HTTPS. На новом адресе браузер может снова запросить доверие
-самоподписанному сертификату; пароль администратора остаётся прежним.
+ESP32 uses one Wi-Fi radio: a channel change when connecting to another network
+may briefly disconnect the AP client. Reconnect to FingerGate and open
+`https://192.168.4.1/` to check the result. HTTP on the AP contains only a link
+to HTTPS. At the new address the browser may again ask you to trust the self-signed
+certificate; the administrator password remains unchanged.
 
-## API и исполнение
+## API and execution
 
-Все POST требуют HTTPS, действующую сессию после замены начального пароля,
-`application/json` и `X-CSRF-Token`.
+All POST requests require HTTPS, a valid session after changing the initial
+password, `application/json` and `X-CSRF-Token`.
 
-| Запрос | JSON |
+| Request | JSON |
 | --- | --- |
 | `POST /api/network/recovery` | `{}` |
 | `POST /api/network/ap-password` | `{"password":"..."}` |
 | `POST /api/wifi` | `{"ssid":"...","password":"..."}` |
 | `POST /api/acknowledge` | `{}` |
 
-202 с `command_id` означает резервирование команды, а не успех подключения.
-Проверять результат следует через `GET /api/status`: `network_command`,
+202 with `command_id` means the command was reserved, not that the connection
+succeeded. Check the result using `GET /api/status`: `network_command`,
 `last_trial`, `ssid`, `sta_ip`, `ap_active`, `ap_ssid`, `ap_remaining_ms`,
-`ap_password_custom`. Пароли, rollback-данные и проверочные хеши не возвращаются.
+`ap_password_custom`. Passwords, rollback data and verifier hashes are not returned.
 
-Запрос резервируется до отправки ответа и активируется только после успешной
-отправки. Владелец сетевого состояния повторно проверяет допустимость операции.
-Wi-Fi callbacks только копируют события в ограниченную очередь. У каждой смены
-сети есть граница отключения и новая ассоциация; старый IP и события прошлой
-попытки не подтверждают новую сеть. Потеря очереди инвалидирует ожидаемый успех.
+The request is reserved before the response and activated only after successful
+delivery. The network state owner checks eligibility again. Wi-Fi callbacks only
+copy events into a bounded queue. Each network change has a disconnect boundary
+and a new association; an old IP and events from a previous attempt do not prove
+the new network works. Queue loss invalidates a pending success.
 
-Сохранение Wi-Fi использует старое значение/его отсутствие в NVS rollback guard:
-guard → candidate → удаление guard → успех. Незавершённый guard имеет приоритет
-при загрузке и восстанавливается идемпотентно. Повреждённые или недоступные
-данные не заменяются значениями по умолчанию. Как и для других операций NVS,
-полный отказ хранения не позволяет гарантировать запись нового запрета; такой
-сбой требует проверки фактически сохранившегося состояния.
+Wi-Fi persistence stores the old value or its absence in an NVS rollback guard:
+guard → candidate → remove guard → success. An unfinished guard takes priority
+at boot and is restored idempotently. Corrupt or unavailable data is not replaced
+with defaults. As with other NVS operations, a total storage failure cannot
+guarantee that a new prohibition is written; inspect the state actually retained.
 
-## Проверка на двух сетях без выключения роутера
+## Two-network test without turning off the router
 
-1. Войти в текущую HTTPS-панель, полностью обновив страницу.
-2. При выключенном AP задать свой пароль AP и дождаться сообщения о сохранении.
-3. Нажать **Open recovery AP (5 minutes)**. Подключить ноутбук/телефон к
-   `FingerGate-XXXX` новым AP-паролем, открыть `https://192.168.4.1/`, войти своим
-   существующим паролем администратора.
-4. Для отрицательной проверки указать вторую сеть с заведомо неверным паролем.
-   Ожидать отказ, три красные вспышки, возврат к AP-пульсу и восстановление
-   прежней STA. Старые настройки не должны исчезнуть.
-5. Пока AP активен, указать правильные credentials второй сети. Ожидать жёлтую
-   индикацию, затем три зелёные вспышки и постоянный синий. В статусе должны быть
-   вторая SSID, новый STA IP и `last_trial: success`.
-6. Нажать **Finish setup and close AP**, перейти ноутбуком/телефоном во вторую
-   сеть и открыть новый HTTPS IP или `finger-gate-XXXX.local`.
-7. Перезапитать плату: она должна подключиться ко второй сети без AP. Пароль
-   администратора, роли и открывание отпечатком должны сохраниться.
-8. Через recovery AP аналогично вернуться в первоначальную сеть.
+1. Fully refresh the current HTTPS portal and sign in.
+2. With the AP off, set your AP password and wait for confirmation.
+3. Select **Open recovery AP (5 minutes)**. Connect the laptop/phone to
+   `FingerGate-XXXX` using the new AP password, open `https://192.168.4.1/` and
+   sign in with the existing administrator password.
+4. For a negative test, enter a second network with a deliberately incorrect
+   password. Expect failure, three red flashes, return to the AP pulse and
+   restoration of the previous STA. The old settings must remain.
+5. While the AP is active, enter the correct credentials for the second network.
+   Expect yellow indication, then three green flashes and solid blue. Status must
+   show the second SSID, new STA IP and `last_trial: success`.
+6. Select **Finish setup and close AP**, connect the laptop/phone to the second
+   network and open the new HTTPS IP or `finger-gate-XXXX.local`.
+7. Power-cycle the board: it should connect to the second network without an AP.
+   The administrator password, roles and fingerprint opening must remain.
+8. Use the recovery AP to return to the original network in the same way.
 
-Отдельно: открыть recovery AP и ничего не менять — через пять минут AP исчезает,
-STA и открывание отпечатком продолжают работать. Проверка отключением домашнего
-роутера не требуется.
+Separately, open the recovery AP without changing anything: it disappears after
+five minutes while STA and fingerprint opening continue. Turning off the home
+router is not required for this test.
 
-Host suite включает переходы lifecycle, ошибки/перезапуск транзакции NVS,
-stale/same-SSID события, потерю очереди, приём HTTP-команд и отображение отказа в
-JavaScript. Реальную смену на вторую сеть выполняет пользователь через интерфейс;
-credentials в чате не нужны.
+The host suite covers lifecycle transitions, NVS transaction failures/restart,
+stale/same-SSID events, queue loss, HTTP command admission and JavaScript failure
+display. The user performs the actual switch through the interface; credentials
+do not need to be shared in chat.

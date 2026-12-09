@@ -1,138 +1,133 @@
-# Регистрация отпечатков и проверка открывания
+# Fingerprint enrollment and opening tests
 
-## Реализовано
+## Implemented behavior
 
-- HTTPS-интерфейс: список отпечатков, регистрация, отмена, имя, роль и удаление.
-- Новая запись всегда активный `User`; роль `Master` назначает администратор
-  отдельно. Обе роли могут открывать, активных Master не больше двух.
-- Регистрация: четыре сканирования с полным снятием пальца между ними,
-  один общий deadline 120 секунд, проверка дубликата и свободного слота.
-- Локальное распознавание работает независимо от Wi-Fi и HTTPS.
-- GPIO8 — встроенный active-low индикатор, а GPIO10 — active-high вход
-  H-trigger релейного модуля; оба получают один импульс 1000 мс. Прежнее
-  heartbeat-мигание удалено. COM/NO реле подключаются к приводу только после
-  стендовой проверки из [`relay-door-sensor.md`](relay-door-sensor.md).
-- После принятого импульса — cooldown 10000 мс, без продления повторными
-  совпадениями. Удержание пальца не вызывает новых открываний; снятие и касание
-  подавляют дребезг длительностью менее 30 мс.
-- Три отдельных совпадения одного Master в фиксированном окне 10 секунд после
-  отпускания третьего касания запускают одну локальную регистрацию нового User.
-  Совпадения во время cooldown также считаются для жеста. Другой палец сбрасывает
-  последовательность. Локальное имя по умолчанию — `Палец №N`.
+- HTTPS interface: list, enroll, cancel, rename, assign roles and delete fingerprints.
+- A new record is always an active `User`; the administrator assigns `Master`
+  separately. Both roles can open the gate; at most two Masters can be active.
+- Enrollment requires four scans with complete finger removal between scans,
+  one overall 120-second deadline, duplicate detection and a free slot.
+- Local recognition works independently of Wi-Fi and HTTPS.
+- GPIO8 is the built-in active-low indicator, and GPIO10 is the active-high
+  H-trigger relay module input; both receive one 1000 ms pulse. The former
+  heartbeat blink has been removed. Connect relay COM/NO to the actuator only
+  after the bench test in [`relay-door-sensor.md`](relay-door-sensor.md).
+- An accepted pulse is followed by a 10000 ms cooldown, not extended by repeated
+  matches. Holding a finger does not cause repeated opening; finger removal and
+  touch suppress bounce shorter than 30 ms.
+- Three separate matches of the same Master within a fixed 10-second window
+  start one local User enrollment after the third touch is released. Matches
+  during cooldown also count toward the gesture. A different finger resets the
+  sequence. The default local name is `Палец №N`.
 
-Единственный владелец UART1, registry и UserStore — fingerprint task. Web-команды
-передаются через очередь из восьми элементов; за проход выполняется не более
-одной команды. API возвращает 202 с `command_id`, результат находится в восьми
-последних квитанциях снимка. Принятие в очередь не означает успешное выполнение.
-Запрос отмены содержит ID конкретной регистрации и не отменяет более новую.
+The fingerprint task is the sole owner of UART1, the registry and UserStore.
+Web commands use an eight-entry queue; at most one command is executed per pass.
+The API returns 202 with `command_id`; the result is in the snapshot's eight most
+recent receipts. Queue admission does not mean success. Cancellation specifies
+the enrollment ID and cannot cancel a newer enrollment.
 
-Обработка GPIO8 и GPIO10 вынесена в аппаратный GPTimer: alarm и GPIO control
-находятся в IRAM, cache-safe ISR выключает оба выхода при записи NVS и независимо
-от ожидания UART. Таймер ставится до включения выходов в критической секции.
-Программная проверка не доказывает электрическую длительность импульса или
-безопасное поведение конкретного реле при включении и reset.
+GPIO8 and GPIO10 are controlled by a hardware GPTimer: alarm and GPIO control
+are in IRAM, and a cache-safe ISR turns both outputs off during NVS writes and
+independently of UART waits. The timer is armed before enabling outputs in a
+critical section. Software tests do not establish electrical pulse duration or
+the safety of a particular relay during power-on and reset.
 
 ## HTTP API
 
-Используются существующие HTTPS session и CSRF; начальный пароль должен быть
-заменён. POST принимает плоский JSON со строковыми полями, максимум 1024 байта.
+The existing HTTPS session and CSRF protections are used; the initial password
+must be changed. POST accepts flat JSON with string fields, up to 1024 bytes.
 
-| Путь | Метод и поля |
+| Path | Method and fields |
 | --- | --- |
-| `/api/fingerprints` | GET: пользователи, карантин, регистрация, последнее решение и квитанции |
-| `/api/enrollment/start` | POST: `name` (необязательно, до 64 байт) |
+| `/api/fingerprints` | GET: users, quarantine, enrollment, last decision and receipts |
+| `/api/enrollment/start` | POST: `name` (optional, up to 64 bytes) |
 | `/api/enrollment/cancel` | POST: `operation_id` |
 | `/api/users/rename` | POST: `slot`, `name` |
-| `/api/users/role` | POST: `slot`, `role` (`User` или `Master`) |
+| `/api/users/role` | POST: `slot`, `role` (`User` or `Master`) |
 | `/api/users/delete` | POST: `slot` |
 
-Slots находятся в диапазоне 0–99. Неизвестные, неактивные и карантинные записи
-не дают доступ. Web endpoint непосредственного открытия отсутствует.
+Slots range from 0 to 99. Unknown, inactive and quarantined records do not grant
+access. There is no direct opening endpoint in the administrator web API.
 
-## Сохранность и восстановление
+## Persistence and recovery
 
-До изменения сенсора сохраняется намерение. Мутирующие UART-команды не
-повторяются автоматически. Неоднозначный store/delete проверяется чтением
-индекса и, для store, поиском текущего шаблона. При невозможности подтверждения
-слот исключается из доступа и распределения. При загрузке сверяются сенсор и
-метаданные; автоматической очистки базы датчика нет.
+An intent is persisted before changing the sensor. Mutating UART commands are
+not retried automatically. Ambiguous store/delete outcomes are checked by
+reading the index and, for store, searching the current template. If confirmation
+is impossible, the slot is excluded from access and allocation. At boot, sensor
+and metadata are reconciled; the sensor database is never cleared automatically.
 
-Изменения имени/роли не меняют сенсорный шаблон. Перед разрушительным откатом
-неудачной фиксации подтверждается отдельный NVS-маркер карантина. Если хранилище
-не позволяет подтвердить даже этот маркер, шаблон сохраняется, а результат —
-`commit_indeterminate`/`update_indeterminate`: это не подтверждение успешного
-отката. После reboot при отсутствии сохранившегося запрета может восстановиться
-целостная committed-запись. Такой результат требует проверки списка и карантина
-администратором. При полном отказе записи NVS гарантировать сохранение нового
-запрета после reboot невозможно.
+Name and role changes do not modify sensor templates. Before a destructive
+rollback of a failed commit, a separate NVS quarantine marker is confirmed. If
+storage cannot confirm even that marker, the template is retained and the result
+is `commit_indeterminate`/`update_indeterminate`: this is not confirmation of a
+successful rollback. After reboot, a complete committed record may be restored
+if no prohibition survived. An administrator must inspect the user and quarantine
+lists after this result. A total NVS write failure cannot guarantee that a new
+prohibition survives reboot.
 
-## Проверки перед аппаратной приёмкой
+## Checks before hardware acceptance
 
-- Host CTest: 9/9 целей; controller — 21 группа сценариев, включая многократные
-  отказы хранения, потерю подтверждения записи/удаления, reboot, deadline,
-  held-finger, Master limit/gesture и cooldown от фактического timestamp выхода.
-- Проверена синтаксическая корректность встроенного JavaScript.
-- ESP-IDF build и размещение ISR/GPIO/GPTimer control в IRAM проверяются перед
-  прошивкой. Визуальная индикация, реальная длительность GPIO8 и физические
-  сканирования требуют проверки на плате.
+- Host CTest: 9/9 targets; controller tests cover 21 scenario groups, including
+  repeated storage failures, lost store/delete acknowledgments, reboot, deadline,
+  held finger, Master limit/gesture and cooldown from the actual output timestamp.
+- Embedded JavaScript syntax was checked.
+- The ESP-IDF build and IRAM placement of ISR/GPIO/GPTimer control are checked
+  before flashing. Visual indications, actual GPIO8 pulse duration and physical
+  scans require board testing.
 
-### Фактическая проверка платы 2026-11-03
+### Board test on 2026-11-03
 
-Прошивка `daf7703` записана через `/dev/ttyACM0` на ту же ESP32-C3 с USB MAC
-`E8:3D:C1:9B:A3:1C`. Hash записанных bootloader/app/partition-table подтверждён
-esptool. Разметка и NVS не стирались; образ 0xf0e90 помещается в app 0x100000.
-После загрузки serial log сообщил `Controller ready=1, users=0, quarantined=0`.
-Сохранённый Wi-Fi подключился, STA IP — `192.168.1.193`. HTTPS `/` по IP и
-`finger-gate-a31d.local` ответил 200, `/api/fingerprints` без сессии — 401.
-Физическую регистрацию и открывание предстоит проверить по процедуре ниже.
+Firmware `daf7703` was flashed through `/dev/ttyACM0` to the same ESP32-C3 with
+USB MAC `E8:3D:C1:9B:A3:1C`. esptool verified the flashed bootloader/app/partition
+table hashes. The partition layout and NVS were not erased; the 0xf0e90 image
+fits in the 0x100000 app partition. The serial log reported
+`Controller ready=1, users=0, quarantined=0`. Saved Wi-Fi connected with STA IP
+`192.168.1.193`. HTTPS `/` over IP and `finger-gate-a31d.local` returned 200;
+`/api/fingerprints` without a session returned 401. Physical enrollment and
+opening remained to be checked using the procedure below at that time.
 
-### Подтверждено пользователем после исправления `2bc8716`
+### User confirmation after fix `2bc8716`
 
-- Открывание зарегистрированным отпечатком работает; GPIO8 включается один раз
-  примерно на одну секунду.
-- Master-жест из трёх отдельных касаний запускает регистрацию; добавление
-  другого пальца этим способом прошло по ожидаемому сценарию.
+- An enrolled fingerprint opens the gate; GPIO8 turns on once for about one second.
+- The Master gesture of three separate touches starts enrollment; adding another
+  finger this way followed the expected sequence.
 
-Дополнительно пользователь подтвердил:
+The user also confirmed:
 
-- После полного отключения питания пользователи, имена и роли сохраняются;
-  зарегистрированные пальцы снова открывают.
-- Незарегистрированный палец не включает GPIO8; регистрация уже существующего
-  отпечатка завершается результатом `duplicate`.
-- Отмена регистрации не создаёт пользователя; удалённый через панель отпечаток
-  больше не открывает.
-- Второго Master назначить можно, третьего — нельзя.
+- After a full power cycle, users, names and roles remain; enrolled fingers still open.
+- An unknown finger does not activate GPIO8; enrolling an existing print returns `duplicate`.
+- Canceling enrollment creates no user; a fingerprint deleted through the portal no longer opens.
+- A second Master can be assigned, but a third cannot.
 
-Аппаратная проверка автономной работы без Wi-Fi пропущена по договорённости:
-отключение домашнего роутера мешает другим пользователям. Этот сценарий не
-считается проверенным на устройстве. Отдельный аппаратный тест timeout регистрации
-также пока не подтверждён.
+Hardware testing without Wi-Fi was skipped by agreement because turning off the
+home router would affect other users. This scenario was not verified on the
+device. A separate hardware enrollment-timeout test was also not confirmed.
 
-## Приёмка пользователем
+## User acceptance
 
-1. Открыть HTTPS-панель и войти своим сохранённым паролем. Должен появиться
-   раздел **Fingerprints**. При старой странице выполнить полное обновление.
-2. Убедиться: GPIO8 не мигает в ожидании и не даёт импульса при включении.
-   Кольцо R558S в ожидании синее.
-3. Ввести имя и нажать **Add fingerprint**. Кольцо жёлтое. По подсказкам
-   приложить один и тот же палец четыре раза, полностью снимая его между
-   сканированиями. Уложиться в 120 секунд.
-4. Дождаться результата `enrolled`, трёх зелёных вспышек и возврата к синему.
-   В списке появляется `User`. Полностью убрать палец после регистрации.
-5. Приложить зарегистрированный палец: GPIO8 должен загореться примерно на одну
-   секунду и погаснуть. В **Refresh fingerprints / last access** — `granted`.
-6. Удерживать палец: повторного импульса не должно быть. Убрать и повторно
-   приложить раньше десяти секунд: GPIO8 не включается, решение `cooldown`.
-   После cooldown новое отдельное касание снова разрешает импульс.
-7. Приложить незарегистрированный палец: три красные вспышки, GPIO8 не включается.
-8. Нажать **Set Master** у нужной записи. Роль должна обновиться сразу. Открывание
-   этим пальцем по-прежнему работает. Третьего Master назначить нельзя.
-9. Перезапитать плату: пароль, имя/роль и отпечаток сохраняются. GPIO8 при старте
-   не включается; распознавание работает снова. Проверить и при отключённом Wi-Fi.
-10. Для Master-жеста сделать три отдельных касания того же Master за десять
-    секунд. После снятия пальца с третьего касания должен включиться жёлтый
-    режим регистрации. Зарегистрировать другой палец; он должен стать User.
+1. Open the HTTPS portal and sign in with the saved password. The **Fingerprints**
+   section should appear. Fully refresh if the page is old.
+2. Verify GPIO8 does not blink while idle or pulse at power-on. The R558S ring is blue when idle.
+3. Enter a name and select **Add fingerprint**. The ring turns yellow. Following
+   the prompts, scan the same finger four times, removing it fully between scans,
+   within 120 seconds.
+4. Wait for `enrolled`, three green flashes and a return to blue. A `User` appears
+   in the list. Remove the finger fully after enrollment.
+5. Apply an enrolled finger: GPIO8 should light for about one second and turn off.
+   **Refresh fingerprints / last access** should show `granted`.
+6. Hold the finger: there should be no second pulse. Remove and reapply it within
+   ten seconds: GPIO8 stays off and the decision is `cooldown`. After cooldown,
+   a new separate touch permits another pulse.
+7. Apply an unknown finger: three red flashes; GPIO8 stays off.
+8. Select **Set Master** for a record. The role should update immediately and the
+   finger should still open. A third Master cannot be assigned.
+9. Power-cycle the board: password, name/role and fingerprint persist. GPIO8
+   stays off at startup and recognition resumes. Also test with Wi-Fi off.
+10. For the Master gesture, touch the same Master finger three separate times in
+    ten seconds. After releasing the third touch, yellow enrollment mode should
+    begin. Enroll another finger; it should become a User.
 
-Дополнительно проверить отмену, duplicate, timeout, переименование и явное
-удаление тестового отпечатка через кнопку с подтверждением. Физические тесты
-регистрации и удаления автоматически не запускаются.
+Also test cancellation, duplicate, timeout, renaming and explicit deletion of a
+test fingerprint using the confirmation button. Physical enrollment and deletion
+tests are not run automatically.

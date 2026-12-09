@@ -1,23 +1,22 @@
 # Finger Gate Opener
 
-Проект устройства для открытия калитки по отпечатку пальца. В репозитории
-хранится 3D-модель корпуса для датчика R558S.
+A fingerprint-operated pedestrian gate opener. The repository also contains
+a 3D-printable enclosure for the R558S sensor.
 
-Отложенные задачи и планы на будущее перечислены в [`TODO.md`](TODO.md).
+Deferred tasks and future plans are listed in [`TODO.md`](TODO.md).
 
-## Прошивка ESP32-C3 SuperMini
+## ESP32-C3 SuperMini firmware
 
-Каталог [`firmware/`](firmware/) содержит прошивку ESP-IDF без Arduino:
-локальное распознавание R558S, HTTPS-администрирование, Wi-Fi recovery,
-постоянный журнал аудита и LAN API для Atlas. GPIO8 (active-low LED) и GPIO10
-(active-high вход H-trigger релейного модуля) выдают один секундный импульс
-открывания. До подключения контактов COM/NO обязательна отдельная стендовая
-проверка релейного модуля.
+The [`firmware/`](firmware/) directory contains ESP-IDF firmware without Arduino:
+local R558S recognition, HTTPS administration, Wi-Fi recovery, a persistent
+audit journal and a LAN API for Atlas. GPIO8 (active-low LED) and GPIO10
+(active-high H-trigger relay module input) produce a one-second opening pulse.
+The relay module must be bench-tested separately before connecting COM/NO.
 
-### Подготовка ESP-IDF
+### Set up ESP-IDF
 
-Нужен ESP-IDF 5.x. Ниже пример установки ESP-IDF 5.5.3 в домашний каталог на
-Linux:
+ESP-IDF 5.x is required. For example, install ESP-IDF 5.5.3 in your home
+directory on Linux:
 
 ```sh
 mkdir -p ~/esp
@@ -25,35 +24,33 @@ git clone --recursive --branch v5.5.3 https://github.com/espressif/esp-idf.git ~
 ~/esp/esp-idf-v5.5.3/install.sh esp32c3
 ```
 
-Перед каждой сборкой откройте новую оболочку и активируйте окружение:
+Before each build, open a new shell and activate the environment:
 
 ```sh
 . ~/esp/esp-idf-v5.5.3/export.sh
 ```
 
-### Сборка и прошивка
+### Build and flash
 
-Общие компоненты подключены как Git-подмодуль
+Shared components are included as the Git submodule
 [`esp-device-components`](https://github.com/kozachenkoartem/esp-device-components)
-в каталоге `firmware/shared/esp-device-components`. Проект закрепляет конкретный
-коммит подмодуля для воспроизводимой сборки. После обычного клонирования
-инициализируйте его из корня репозитория:
+at `firmware/shared/esp-device-components`. The project pins a specific submodule
+commit for reproducible builds. After a normal clone, initialize it from the
+repository root:
 
 ```sh
 git submodule update --init --recursive
 ```
 
-При клонировании с `git clone --recurse-submodules` этот шаг выполняется
-автоматически. После переключения ветки или обновления проекта повторите команду,
-чтобы получить закреплённую версию подмодуля.
+This step is automatic with `git clone --recurse-submodules`. Repeat the command
+after switching branches or updating the project to obtain the pinned version.
 
-Из общего репозитория используются журнал событий, сервис времени с
-SNTP-синхронизацией, компоненты хранения, настройки Wi-Fi, авторизации, TLS,
-OTA и веб-интерфейса; их исходники и документация находятся в подмодуле.
+The shared repository provides the event journal, SNTP time service, storage,
+Wi-Fi settings, authentication, TLS, OTA and web interface components. Their
+source and documentation are in the submodule.
 
-Подключите ESP32-C3 SuperMini к USB-кабелю передачи данных. Определите
-последовательный порт, например `ls /dev/ttyACM* /dev/ttyUSB*`; ниже он указан
-как `<PORT>`.
+Connect the ESP32-C3 SuperMini using a USB data cable. Identify its serial port,
+for example with `ls /dev/ttyACM* /dev/ttyUSB*`; it is shown as `<PORT>` below.
 
 ```sh
 idf.py -C firmware set-target esp32c3
@@ -62,61 +59,55 @@ idf.py -C firmware -p <PORT> flash
 idf.py -C firmware -p <PORT> monitor
 ```
 
-Чтобы выйти из монитора, нажмите `Ctrl-]`. Ожидаемый результат: строки
-диагностики, запуск HTTPS и подключение к сохранённой Wi-Fi сети. GPIO8
-используется как индикатор открывания: секундный импульс при разрешённом
-совпадении отпечатка или команде Atlas.
+Press `Ctrl-]` to exit the monitor. Expected output includes diagnostics, HTTPS
+startup and connection to the saved Wi-Fi network. GPIO8 indicates opening with
+a one-second pulse on an authorized fingerprint match or Atlas command.
 
-### HTTPS-администрирование
+### HTTPS administration
 
-После подключения к Wi-Fi откройте `https://finger-gate-XXXX.local/` либо
-`https://<IP-платы>/`. Начальные credentials — `admin` / `admin`, с обязательной
-заменой пароля. Сертификат устройства самоподписанный. Настройка, API и результаты
-проверки описаны в [`docs/https-admin.md`](docs/https-admin.md).
+After connecting to Wi-Fi, open `https://finger-gate-XXXX.local/` or
+`https://<board-IP>/`. Initial credentials are `admin` / `admin`; the password
+must be changed. The device certificate is self-signed. Setup, API and validation
+are described in [`docs/https-admin.md`](docs/https-admin.md).
 
-Событийный транспорт выбирается при сборке: MQTT используется по умолчанию, а
-варианты SSE и None взаимно исключают MQTT. MQTT публикует события только в
-доверенную LAN по TCP без TLS и не принимает команд управления. Его настройка,
-ACL брокера, topics и правила восстановления описаны в
-[`docs/mqtt.md`](docs/mqtt.md). Versioned REST API доверенного локального хаба
-Atlas использует Bearer-токен, pinning сертификата устройства и журнал аудита
-во всех сборках; SSE добавляется только в SSE-сборке. REST остаётся на
-`https://<host>:443`, а SSE доступен только по
-`https://<host>:8443/api/v1/events/stream`. Оба порта используют одну TLS
-идентичность устройства. Контракт, ограничение на одного SSE-клиента,
-идемпотентные команды калитки и предупреждение о USB-миграции разделов описаны в
-[`docs/hub-api.md`](docs/hub-api.md).
+The event transport is selected at build time: MQTT is the default, while SSE
+and None are mutually exclusive alternatives. MQTT publishes events only over
+unencrypted TCP in a trusted LAN and does not accept control commands. See
+[`docs/mqtt.md`](docs/mqtt.md) for setup, broker ACLs, topics and recovery.
+The versioned REST API for the trusted local Atlas hub uses a bearer token,
+device certificate pinning and the audit journal in every build; SSE is available
+only in an SSE build. REST remains on `https://<host>:443`, while SSE is available
+only at `https://<host>:8443/api/v1/events/stream`. Both ports use the same TLS
+identity. The contract, single SSE-client limit, idempotent gate commands and
+USB partition migration warning are documented in [`docs/hub-api.md`](docs/hub-api.md).
 
-Временный recovery AP и смена Wi-Fi без сброса данных описаны в
+The temporary recovery AP and changing Wi-Fi without resetting data are described in
 [`docs/network-recovery.md`](docs/network-recovery.md).
 
-## Датчик отпечатка пальца R558S
+## R558S fingerprint sensor
 
-R558S — ёмкостный модуль распознавания отпечатков пальцев со встроенной
-обработкой и хранением шаблонов. Модуль самостоятельно регистрирует отпечатки
-и выполняет поиск совпадений; управляющая плата обменивается командами и
-результатами по UART.
+The R558S is a capacitive fingerprint module with built-in processing and
+template storage. It enrolls fingerprints and searches for matches independently;
+the controller exchanges commands and results with it over UART.
 
-| Характеристика | Значение |
+| Characteristic | Value |
 | --- | --- |
-| Питание и уровни логики | 3.3 В |
-| Интерфейс | UART, 57 600 бод |
-| Ёмкость базы шаблонов | До 100 отпечатков |
-| Диаметр части, проходящей через панель | Около 19 мм (посадочное отверстие в напечатанном корпусе — 19,1 мм) |
-| Наружный диаметр буртика | 21 мм (измерено на имеющемся экземпляре) |
-| Индикация | Встроенная светодиодная подсветка |
+| Power and logic levels | 3.3 V |
+| Interface | UART, 57,600 baud |
+| Template capacity | Up to 100 fingerprints |
+| Panel opening diameter | About 19 mm (19.1 mm in the printed enclosure) |
+| Outer bezel diameter | 21 mm (measured on the available unit) |
+| Indicator | Built-in LED illumination |
 
-Вход `RX` датчика не рассчитан на 5 В. При подключении к плате с логикой 5 В
-нужен преобразователь уровней либо резистивный делитель между `TX` платы и
-`RX` датчика. Линии UART подключаются перекрёстно: `TX` датчика к `RX`
-контроллера, `RX` датчика к `TX` контроллера.
+The sensor `RX` input is not 5 V tolerant. With 5 V logic, use a level shifter or
+resistor divider between board `TX` and sensor `RX`. Cross-connect UART lines:
+sensor `TX` to controller `RX`, and sensor `RX` to controller `TX`.
 
-Ориентир по протоколу и электрическим характеристикам: [руководство R558-S (PDF)](https://cdn-shop.adafruit.com/product-files/4750/R558-S_fingerprint_module_user_manual-V1.1_1___2___1_.pdf).
-Перед подключением необходимо сверить распиновку и допустимые напряжения с
-документацией конкретной ревизии датчика; цвета проводов сами по себе не
-гарантируют правильного подключения.
+Protocol and electrical reference: [R558-S manual (PDF)](https://cdn-shop.adafruit.com/product-files/4750/R558-S_fingerprint_module_user_manual-V1.1_1___2___1_.pdf).
+Before wiring, verify pinout and voltage limits against the documentation for
+your sensor revision; wire colors alone do not guarantee correct connections.
 
-Для проверки касания подключите модуль при отключённом питании:
+For touch testing, connect the module with power disconnected:
 
 | R558S | ESP32-C3 SuperMini |
 | --- | --- |
@@ -124,69 +115,68 @@ R558S — ёмкостный модуль распознавания отпеч�
 | GND | GND |
 | TX | GPIO4 (RX) |
 | RX | GPIO2 (TX) |
-| TOUCH_OUT | GPIO3 (вход без внутренней подтяжки) |
+| TOUCH_OUT | GPIO3 (input without internal pull-up) |
 
-Регистрация, роли и удаление доступны через защищённую HTTPS-панель.
-Распознавание выполняется локально, независимо от сети; для разрешённого пальца
-GPIO8 и GPIO10 выдают секундный импульс открытия. Порядок проверки описан в
+Enrollment, roles and deletion are available through the protected HTTPS portal.
+Recognition runs locally without the network; an authorized finger produces a
+one-second opening pulse on GPIO8 and GPIO10. Test procedures are described in
 [`docs/fingerprint-access.md`](docs/fingerprint-access.md).
 
-Проверенный формат протокола и результаты стендовой регистрации описаны в
+The verified protocol format and bench enrollment results are documented in
 [`docs/r558s-protocol.md`](docs/r558s-protocol.md).
 
-## Схема подключения ESP32-C3
+## ESP32-C3 wiring
 
-![Схема подключения R558S к ESP32-C3 SuperMini](docs/r558s-esp32c3-wiring.png)
+![R558S to ESP32-C3 SuperMini wiring](docs/r558s-esp32c3-wiring.png)
 
-Схема показывает пайку по маркировке выводов ESP32-C3 SuperMini и цвета
-конкретного кабеля R558S из проекта. Векторный вариант доступен по ссылке:
-[схема пайки (SVG)](docs/r558s-esp32c3-wiring.svg).
+The diagram shows connections by ESP32-C3 SuperMini pin label and the wire colors
+of this project's particular R558S cable. A vector version is available:
+[wiring diagram (SVG)](docs/r558s-esp32c3-wiring.svg).
 
-Питание датчика — только 3,3 В. Полная схема также показывает GPIO10 для
-управления реле и GPIO5 для сухого контакта калитки. Питание ESP32 от USB годится
-для стендовой проверки логики; достаточность питания для конкретного релейного
-модуля нужно проверить измерением его тока и просадки 3,3 В.
+Power the sensor at 3.3 V only. The full diagram also shows GPIO10 for relay
+control and GPIO5 for the gate dry contact. USB power is suitable for bench
+logic tests; verify power sufficiency for the actual relay module by measuring
+its current and the 3.3 V rail voltage drop.
 
-## Реле и датчик калитки
+## Relay and gate contact
 
-| ESP32-C3 | Назначение |
+| ESP32-C3 | Purpose |
 | --- | --- |
-| GPIO2 | UART TX к R558S RX |
+| GPIO2 | UART TX to R558S RX |
 | GPIO3 | R558S TOUCH_OUT |
-| GPIO4 | UART RX от R558S TX |
-| GPIO5 | опциональный сухой датчик калитки на GND |
-| GPIO8 | встроенный active-low LED импульса открытия |
-| GPIO10 | IN H-trigger релейного модуля, active-high |
+| GPIO4 | UART RX from R558S TX |
+| GPIO5 | Optional gate dry contact to GND |
+| GPIO8 | Built-in active-low opening-pulse LED |
+| GPIO10 | Active-high H-trigger relay module IN |
 
-GPIO2/3/4 остаются линиями R558S. GPIO5 работает с внутренней подтяжкой и не
-должен получать внешнее напряжение. GPIO10 управляет только входом IN: COM/NO
-являются изолированными контактами реле, не выводами ESP32. Полная распиновка,
-защита кабеля GPIO5, NC/NO и обязательная стендовая проверка приведены в
+GPIO2/3/4 remain assigned to R558S. GPIO5 uses an internal pull-up and must not
+receive external voltage. GPIO10 drives only IN: COM/NO are isolated relay
+contacts, not ESP32 pins. Full wiring, GPIO5 cable protection, NC/NO and the
+required bench test are described in
 [`docs/relay-door-sensor.md`](docs/relay-door-sensor.md).
 
-## Корпус датчика
+## Sensor enclosure
 
-Каталог [`STL/`](STL/) содержит корпус, рассчитанный на установку R558S в
-калитке или другой панели. Модель имеет скруглённый внешний контур, центральное
-посадочное отверстие под датчик, внутреннюю выборку и полукруглый канал для
-кабеля на задней стороне.
+The [`STL/`](STL/) directory contains an enclosure for mounting the R558S in a
+gate or other panel. It has rounded outer edges, a central sensor opening, an
+internal recess and a semicircular rear cable channel.
 
-| Параметр модели | Значение |
+| Model parameter | Value |
 | --- | --- |
-| Внешние размеры | 32 × 32 × 14 мм |
-| Скругление углов | Радиус 7 мм |
-| Отверстие под датчик | Диаметр 19.1 мм |
-| Внутренняя выборка | Диаметр 23 мм |
-| Толщина передней стенки | 2 мм |
-| Кабельный канал | Полукруглый, радиус 1,5 мм, углублён на 0,8 мм относительно предыдущей версии |
+| Outer dimensions | 32 × 32 × 14 mm |
+| Corner radius | 7 mm |
+| Sensor opening | 19.1 mm diameter |
+| Internal recess | 23 mm diameter |
+| Front wall thickness | 2 mm |
+| Cable channel | Semicircular, 1.5 mm radius, 0.8 mm deeper than the previous version |
 
-### Файлы корпуса
+### Enclosure files
 
-| Файл | Назначение |
+| File | Purpose |
 | --- | --- |
-| [`STL/R558S_case_v3_deeper_round_channel.stl`](STL/R558S_case_v3_deeper_round_channel.stl) | Сетка модели для 3D-печати. |
-| [`STL/R558S_case_v3_deeper_round_channel.step`](STL/R558S_case_v3_deeper_round_channel.step) | Геометрия корпуса в STEP для просмотра и доработки в CAD-системах. |
-| [`STL/R558S_case_v3_deeper_round_channel.py`](STL/R558S_case_v3_deeper_round_channel.py) | Параметрический исходник CadQuery; изменяйте размеры в константах в начале файла и повторно экспортируйте STL и STEP. |
+| [`STL/R558S_case_v3_deeper_round_channel.stl`](STL/R558S_case_v3_deeper_round_channel.stl) | Mesh for 3D printing. |
+| [`STL/R558S_case_v3_deeper_round_channel.step`](STL/R558S_case_v3_deeper_round_channel.step) | STEP geometry for viewing and CAD editing. |
+| [`STL/R558S_case_v3_deeper_round_channel.py`](STL/R558S_case_v3_deeper_round_channel.py) | Parametric CadQuery source; edit constants at the top and re-export STL and STEP. |
 
-Для запуска исходника требуется Python с библиотекой CadQuery. Скрипт
-перезаписывает STL и STEP с тем же именем в каталоге `STL/`.
+The source requires Python and CadQuery. The script overwrites the STL and STEP
+files of the same name in `STL/`.
