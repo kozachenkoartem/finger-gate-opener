@@ -245,6 +245,41 @@ void test_rotation_preserves_latest_512_events()
     require(page.events.size() == 512, "rotation retains exactly 512 events");
     require(page.events.front().elapsed_ms == 2 && page.events.back().elapsed_ms == 513,
             "rotation drops only the oldest event");
+    fg::AuditPage newest;
+    require(audit.read_before({}, 32, &newest) == fg::AuditResult::Ok && newest.events.size() == 32 &&
+            newest.events.front().elapsed_ms == 513 && newest.events.back().elapsed_ms == 482 && newest.has_more,
+            "full journal opens with the latest page");
+    const auto cursor = newest.next_after;
+    fg::AuditRecord later{};
+    later.elapsed_ms = 514;
+    require(audit.append(later) == fg::AuditResult::Ok, "append during reverse pagination");
+    require(audit.read_before(cursor, 32, &newest) == fg::AuditResult::Ok && newest.events.size() == 32 &&
+            newest.events.front().elapsed_ms == 481 && newest.events.back().elapsed_ms == 450,
+            "rotation between pages keeps the exclusive cursor and ordering");
+}
+
+void test_snapshot_survives_retained_record_relocation()
+{
+    fg::MemoryAuditStorage storage;
+    fg::AuditStore audit(storage);
+    require(audit.initialize() == fg::AuditResult::Ok, "snapshot store initializes");
+    for (uint64_t value = 1; value <= 513; ++value) {
+        fg::AuditRecord event{};
+        event.elapsed_ms = value;
+        require(audit.append(event) == fg::AuditResult::Ok, "append snapshot fixture");
+    }
+    fg::AuditStore::Snapshot snapshot;
+    require(audit.snapshot(&snapshot) == fg::AuditResult::Ok, "capture full journal snapshot");
+    fg::AuditPage page;
+    require(audit.read_snapshot(snapshot, {1, 480}, 32, &page) == fg::AuditResult::Ok &&
+            page.events.size() == 32 && page.events.back().id.sequence == 512 && page.has_more,
+            "read first snapshot page");
+    fg::AuditRecord later{};
+    later.elapsed_ms = 514;
+    require(audit.append(later) == fg::AuditResult::Ok, "rotate while streaming snapshot");
+    require(audit.read_snapshot(snapshot, page.next_after, 32, &page) == fg::AuditResult::Ok &&
+            page.events.size() == 1 && page.events.front().id.sequence == 513 && !page.has_more,
+            "read relocated snapshot record without including the later append");
 }
 
 void test_reboot_preserves_committed_events()
@@ -484,6 +519,7 @@ int main()
     test_timestamp_extension_survives_reboot_rotation_and_crc_recovery();
     test_clear_discards_timestamp_extension_without_changing_record_layout();
     test_rotation_preserves_latest_512_events();
+    test_snapshot_survives_retained_record_relocation();
     test_reboot_preserves_committed_events();
     test_clear_invalidates_old_cursor();
     test_future_cursor_is_rejected();

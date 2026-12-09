@@ -81,7 +81,7 @@ int main()
     const auto status = provisioning.status_json();
     const std::string expected = "{\"state\":\"ap_ready\",\"message\":\"Setup access point is ready\","
         "\"sta_ip\":\"\",\"ssid\":\"\",\"hostname\":\"finger-gate-0181\",\"ap_ip\":\"192.168.4.1\","
-        "\"ap_ssid\":\"FingerGate-0181\",\"ap_active\":true,\"recovery\":false,\"trial\":false,"
+        "\"ap_ssid\":\"FingerGate-0181\",\"rssi_dbm\":null,\"ap_active\":true,\"recovery\":false,\"trial\":false,"
         "\"ap_closing\":false,\"maintenance\":false,\"maintenance_entering\":false,\"last_trial\":\"\","
         "\"ap_password_custom\":true,\"ap_remaining_ms\":0,\"ota_restoring\":false,"
         "\"network_command\":{\"id\":0,\"result\":\"\"}}";

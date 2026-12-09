@@ -37,6 +37,7 @@ esp_partition_t running{0x10, 0, 4096, "ota_0"}, next{0x11, 4096, 4096, "ota_1"}
 std::vector<unsigned> notifications;
 std::vector<TickType_t> waits;
 std::vector<std::string> stream_chunks;
+std::function<void()> chunk_action;
 unsigned terminal_chunks = 0;
 std::function<void()> stream_wait_action;
 std::mutex stream_wait_mutex;
@@ -68,12 +69,15 @@ esp_err_t httpd_resp_send(httpd_req_t* req, const char* s, long n) {
     if (req->block_send) task_entry(task_context);
     return req->fail_send ? ESP_FAIL : ESP_OK;
 }
-esp_err_t httpd_resp_send_chunk(httpd_req_t*, const char* data, long size) {
-    if (data) stream_chunks.emplace_back(data, size);
+esp_err_t httpd_resp_send_chunk(httpd_req_t* req, const char* data, long size) {
+    if (data) {
+        stream_chunks.emplace_back(data, size); req->response.append(data, size);
+        if (chunk_action) { auto action = std::move(chunk_action); action(); }
+    }
     else ++terminal_chunks;
     return ESP_OK;
 }
-esp_err_t httpd_resp_sendstr_chunk(httpd_req_t*, const char*) { return ESP_OK; }
+esp_err_t httpd_resp_sendstr_chunk(httpd_req_t* req, const char* data) { if (data) req->response += data; return ESP_OK; }
 esp_err_t httpd_ssl_start(httpd_handle_t* server, const httpd_ssl_config_t* config) {
     ++started_servers;
     if (started_servers == 1) admin_route_limit = config->httpd.max_uri_handlers;
@@ -168,6 +172,7 @@ namespace fg {
 bool TlsIdentity::initialize(KeyValueStore&, const std::string&) { return true; }
 std::string TimeService::status_json() const { return "{}"; }
 TimeSnapshot TimeService::snapshot() const { return {}; }
+bool TimeService::available() const { return false; }
 bool Provisioning::begin_ota() { if (hold) return false; hold = true; return true; }
 void Provisioning::end_ota() { trace.emplace_back("release"); hold = false; }
 std::string Provisioning::status_json() { return "{}"; }
@@ -432,8 +437,29 @@ int main() {
     require(send(server, events) == ESP_OK && events.status == "200 OK" &&
             events.response.find("\\\"<img") != std::string::npos && events.response.find(secret) == std::string::npos,
             "journal escapes known fields and redacts unknown fields");
+    auto latest_events = request(HTTP_GET, "/api/device/events?before=0:0", {}, cookie);
+    require(send(server, latest_events) == ESP_OK && latest_events.status == "200 OK" &&
+            latest_events.response.find("\"event_code\":61166") < latest_events.response.find("\"event_code\":32769") &&
+            latest_events.response.find("\\\"<img") != std::string::npos && latest_events.response.find(secret) == std::string::npos,
+            "newest journal page preserves order and redaction");
     auto bad_cursor = request(HTTP_GET, "/api/device/events?after=1:1&secret=value", {}, cookie);
     require(send(server, bad_cursor) == ESP_OK && bad_cursor.status == "400 Bad Request", "journal rejects malformed cursor");
+    for (unsigned index = 0; index < 40; ++index) require(audit.append(known_event), "append recovery fixture");
+    stream_chunks.clear();
+    chunk_action = [&] {
+        fg::AuditRecord later = known_event;
+        later.name.fill(0);
+        const std::string marker = "after-snapshot";
+        std::copy(marker.begin(), marker.end(), later.name.begin());
+        require(audit.append(later), "append concurrently with streamed recovery");
+    };
+    auto recovery = request(HTTP_GET, "/api/v1/events?limit=64");
+    recovery.headers["Authorization"] = "Bearer " + hub_token;
+    require(send(server, recovery) == ESP_OK && recovery.status == "200 OK" &&
+            recovery.response.find("\"retained_from\":") != std::string::npos &&
+            recovery.response.find("\"retained_to\":") != std::string::npos && stream_chunks.size() > 1 &&
+            recovery.response.find("after-snapshot") == std::string::npos,
+            "hub history sends bounded chunks and preserves retained bounds");
     clock_ms += 15 * 60 * 1000;
     auto expired = request(HTTP_GET, "/api/session", {}, cookie);
     require(send(server, expired) == ESP_OK && expired.status == "401 Unauthorized", "idle session expires");

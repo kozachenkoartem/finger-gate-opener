@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include "esp_mac.h"
+#include "esp_wifi.h"
 
 namespace fg {
 esp_err_t Provisioning::start()
@@ -42,11 +43,14 @@ std::string Provisioning::status_json()
 {
     const auto snapshot = owner_.snapshot();
     const auto& status = snapshot.status;
+    wifi_ap_record_t ap = {};
+    const bool signal_available = status.connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
     return "{\"state\":" + json_quote(status.state) + ",\"message\":" + json_quote(status.message) +
         ",\"sta_ip\":" + json_quote(status.sta_ip) + ",\"ssid\":" + json_quote(status.ssid) +
         ",\"hostname\":" + json_quote(snapshot.hostname) + ",\"ap_ip\":" +
         json_quote(status.ap_active ? device_network::NetworkOwner::kApAddress : "") +
-        ",\"ap_ssid\":" + json_quote(snapshot.ap_ssid) + ",\"ap_active\":" + (status.ap_active ? "true" : "false") +
+        ",\"ap_ssid\":" + json_quote(snapshot.ap_ssid) + ",\"rssi_dbm\":" + (signal_available ? std::to_string(ap.rssi) : "null") +
+        ",\"ap_active\":" + (status.ap_active ? "true" : "false") +
         ",\"recovery\":" + (status.recovery ? "true" : "false") + ",\"trial\":" + (status.trial ? "true" : "false") +
         ",\"ap_closing\":" + (status.ap_closing ? "true" : "false") + ",\"maintenance\":" + (status.maintenance ? "true" : "false") +
         ",\"maintenance_entering\":" + (status.maintenance_entering ? "true" : "false") +

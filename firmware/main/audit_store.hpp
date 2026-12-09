@@ -53,6 +53,7 @@ using MemoryAuditStorage = event_journal::MemoryStorage;
 
 class AuditStore {
 public:
+    using Snapshot = event_journal::Store::Snapshot;
     static constexpr size_t kSectorSize = 4096;
     static constexpr size_t kRecordSize = 512;
     static constexpr size_t kRecordSectors = 64;
@@ -69,9 +70,15 @@ public:
     AuditResult append_with_record(AuditRecord* event);
     AuditResult append_ota_once(AuditRecord* event, bool* inserted);
     AuditResult read_after(AuditCursor after, size_t limit, AuditPage* page);
+    AuditResult read_before(AuditCursor before, size_t limit, AuditPage* page);
+    AuditResult tail_cursor(AuditCursor* tail) { return journal_.tail_cursor(tail); }
+    AuditResult retained_bounds(AuditCursor* first, AuditCursor* last) { return journal_.retained_bounds(first, last); }
+    AuditResult snapshot(Snapshot* snapshot) { return journal_.snapshot(snapshot); }
+    AuditResult read_snapshot(const Snapshot& snapshot, AuditCursor after, size_t limit, AuditPage* page);
     AuditResult clear();
 
 private:
+    AuditResult read_page(AuditCursor cursor, size_t limit, AuditPage* page, bool reverse);
     event_journal::Store journal_;
 };
 

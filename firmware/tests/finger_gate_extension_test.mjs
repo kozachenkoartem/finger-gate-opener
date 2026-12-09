@@ -13,17 +13,9 @@ class Element {
   set innerHTML(value) {
     assert.ok(!value.includes('<img'), 'project template contains no injected value');
     for (const match of value.matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1],new Element(match[1]));
-    nodes.get('fgMqtt').hidden=value.includes('id="fgMqtt" hidden');
     nodes.get('fgPulse').elements.milliseconds = new Element('milliseconds');
     nodes.get('fgDoor').elements.enabled = {checked:false};
     nodes.get('fgDoor').elements.contact = {value:'nc'};
-    nodes.get('fgNtp').elements.server = new Element('server');
-    nodes.get('fgMqttForm').elements.enabled = {checked:false};
-    nodes.get('fgMqttForm').elements.host = new Element('host');
-    nodes.get('fgMqttForm').elements.port = new Element('port');
-    nodes.get('fgMqttForm').elements.username = new Element('username');
-    nodes.get('fgMqttForm').elements.password = new Element('password');
-    nodes.get('fgMqttForm').elements.topic_prefix = new Element('topic_prefix');
   }
 }
 const document={getElementById:id=>nodes.get(id),createElement:tag=>new Element(tag),activeElement:null};
@@ -62,25 +54,9 @@ await scheduled();
 await new Promise(resolve=>setImmediate(resolve));
 assert.match(messages.at(-1),/Contact settings applied/);
 assert.match(nodes.get('fgDoorStatus').textContent,/sensor ready.*storage available/);
-assert.equal(nodes.get('fgNtp').elements.server.value,'pool.ntp.org','NTP form loads the saved server');
-assert.equal(nodes.get('fgMqtt').hidden,true,'MQTT controls are hidden without the MQTT build endpoint');
-nodes.get('fgNtp').elements.server.value='time.example';
-await nodes.get('fgNtp').onsubmit({preventDefault(){},target:nodes.get('fgNtp')});
-assert.equal(JSON.stringify(calls.at(-1)),JSON.stringify({path:'/api/ntp',method:'POST',data:{server:'time.example'}}),'NTP form submits the server');
-assert.match(messages.at(-1),/reboot required/i);
+assert.equal(nodes.has('fgNtp'),false,'Time settings use the shared portal');
+assert.equal(nodes.has('fgMqtt'),false,'MQTT settings use the shared portal');
 await nodes.get('fgHubCreate').onclick();
 assert.equal(nodes.get('fgHubToken').value,'test-token');
 cleanup();
 assert.equal(nodes.get('fgHubToken').value,'','token cleared on logout');
-const mqttCall=async(path,method,data)=>{if(path==='/api/mqtt'){calls.push({path,method,data});return {enabled:true,host:'broker.example',port:1883,username:'gate',password_configured:true,topic_prefix:'site/gate',configured:true,connected:true,last_error:'connection_lost',reconnect_count:7,delivery_errors:11,dropped:13};}return call(path,method,data);};
-const mqttCleanup=context.deviceExtension(new Element('mqttRoot'),mqttCall,message=>messages.push(message));
-await new Promise(resolve=>setImmediate(resolve));
-assert.equal(nodes.get('fgMqtt').hidden,false,'MQTT controls are shown only when the MQTT API is available');
-assert.match(nodes.get('fgMqttStatus').textContent,/connected.*connection_lost.*reconnects 7.*delivery errors 11.*drops 13/i,'MQTT runtime diagnostics are rendered without credentials');
-await nodes.get('fgMqttForm').onsubmit({preventDefault(){},target:nodes.get('fgMqttForm')});
-assert.equal(Object.hasOwn(calls.at(-1).data,'password'),false,'untouched MQTT password remains absent from settings update');
-nodes.get('fgMqttForm').elements.password.value='';
-nodes.get('fgMqttForm').elements.password.oninput();
-await nodes.get('fgMqttForm').onsubmit({preventDefault(){},target:nodes.get('fgMqttForm')});
-assert.equal(calls.at(-1).data.password,'','explicitly empty MQTT password clears the saved password');
-mqttCleanup();

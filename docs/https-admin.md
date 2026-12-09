@@ -59,6 +59,7 @@
 | `DELETE /api/hub/token` | Отозвать token Atlas |
 | `GET /api/audit` | Просмотр постоянного журнала администратора |
 | `GET /api/device/events?after=<epoch:sequence>` | Постраничный журнал общей панели, до 32 событий |
+| `GET /api/device/events?before=<epoch:sequence>` | Журнал от новых записей к старым; `0:0` начинает с последней записи |
 | `POST /api/audit/clear` | JSON `{}`; очистить постоянный журнал |
 | `POST /api/door-sensor` | JSON `enabled` (`true`/`false`) и `contact` (`nc`/`no`); поставить изменение датчика калитки в очередь |
 | `GET /api/ota` | Текущая версия, выбранный и работающий слот и состояние OTA |

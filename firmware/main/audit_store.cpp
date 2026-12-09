@@ -83,13 +83,32 @@ AuditResult AuditStore::append_ota_once(AuditRecord* event, bool* inserted)
 }
 AuditResult AuditStore::read_after(AuditCursor after, size_t limit, AuditPage* page)
 {
+    return read_page(after, limit, page, false);
+}
+AuditResult AuditStore::read_before(AuditCursor before, size_t limit, AuditPage* page)
+{
+    return read_page(before, limit, page, true);
+}
+AuditResult AuditStore::read_snapshot(const Snapshot& snapshot, AuditCursor after, size_t limit, AuditPage* page)
+{
     if (!page) return AuditResult::Invalid;
     page->events.clear();
     const auto sink = [](const event_journal::Record& raw, void* context) {
         static_cast<AuditPage*>(context)->events.push_back(decode(raw));
     };
     const auto reserve = [](size_t count, void* context) { static_cast<AuditPage*>(context)->events.reserve(count); };
-    return journal_.visit_after(after, limit, sink, reserve, page, &page->next_after, &page->has_more);
+    return journal_.visit_snapshot_after(snapshot, after, limit, sink, reserve, page, &page->next_after, &page->has_more);
+}
+AuditResult AuditStore::read_page(AuditCursor cursor, size_t limit, AuditPage* page, bool reverse)
+{
+    if (!page) return AuditResult::Invalid;
+    page->events.clear();
+    const auto sink = [](const event_journal::Record& raw, void* context) {
+        static_cast<AuditPage*>(context)->events.push_back(decode(raw));
+    };
+    const auto reserve = [](size_t count, void* context) { static_cast<AuditPage*>(context)->events.reserve(count); };
+    return reverse ? journal_.visit_before(cursor, limit, sink, reserve, page, &page->next_after, &page->has_more) :
+                     journal_.visit_after(cursor, limit, sink, reserve, page, &page->next_after, &page->has_more);
 }
 AuditResult AuditStore::clear() { return journal_.clear(); }
 

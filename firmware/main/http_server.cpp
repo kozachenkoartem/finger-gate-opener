@@ -51,7 +51,7 @@ const char* hub_command_state_name(HubCommandState state)
 constexpr char kLogTag[] = "admin_https";
 constexpr size_t kMaxHeader = 1024;
 constexpr uint32_t kServerStartupStack = 12288;
-constexpr size_t kAdminCommonRouteCount = 37;
+constexpr size_t kAdminCommonRouteCount = 39;
 #if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
 constexpr size_t kAdminTransportRouteCount = 2;
 #else
@@ -63,6 +63,7 @@ constexpr uint64_t kOtaTotalTimeoutMs = 300000;
 constexpr uint64_t kOtaIdleTimeoutMs = 10000;
 constexpr uint32_t kOtaRestartStack = 4096;
 constexpr size_t kOtaBufferSize = 4096;
+constexpr size_t kAuditReadPageSize = 32;
 extern const unsigned char kExtensionStart[] asm("_binary_finger_gate_extension_js_start");
 extern const unsigned char kExtensionEnd[] asm("_binary_finger_gate_extension_js_end");
 
@@ -73,9 +74,19 @@ public:
     explicit AuditWebPort(AuditStore& store) : store_(store) {}
     device_web::JournalResult read(device_web::JournalCursor after, size_t limit, device_web::JournalPage* page) override
     {
+        return read_page(after, limit, page, false);
+    }
+    device_web::JournalResult read_before(device_web::JournalCursor before, size_t limit, device_web::JournalPage* page) override
+    {
+        return read_page(before, limit, page, true);
+    }
+private:
+    device_web::JournalResult read_page(device_web::JournalCursor cursor, size_t limit, device_web::JournalPage* page, bool reverse)
+    {
         if (!page || !store_.ready()) return device_web::JournalResult::Unavailable;
         AuditPage source;
-        const auto result = store_.read_after({after.epoch, after.sequence}, limit, &source);
+        const auto result = reverse ? store_.read_before({cursor.epoch, cursor.sequence}, limit, &source) :
+                                      store_.read_after({cursor.epoch, cursor.sequence}, limit, &source);
         if (result == AuditResult::Invalid)
             return store_.ready() ? device_web::JournalResult::InvalidCursor : device_web::JournalResult::Unavailable;
         if (result != AuditResult::Ok) return device_web::JournalResult::Unavailable;
@@ -106,7 +117,6 @@ public:
         page->has_more = source.has_more;
         return device_web::JournalResult::Ok;
     }
-private:
     AuditStore& store_;
 };
 
@@ -173,6 +183,45 @@ esp_err_t json_response(httpd_req_t* request, const char* status, const std::str
     return httpd_resp_send(request, body.data(), body.size());
 }
 
+esp_err_t stream_audit(httpd_req_t* request, AuditStore& store, AuditCursor after, size_t limit, bool hub)
+{
+    AuditStore::Snapshot snapshot;
+    if (store.snapshot(&snapshot) != AuditResult::Ok)
+        return json_response(request, "503 Service Unavailable", "{\"error\":\"Audit storage unavailable\"}");
+    const auto first = snapshot.first();
+    const auto last = snapshot.last();
+    const auto cursor_string = [](AuditCursor cursor) { return std::to_string(cursor.epoch) + ":" + std::to_string(cursor.sequence); };
+    AuditPage page;
+    auto result = store.read_snapshot(snapshot, after, std::min(limit, kAuditReadPageSize), &page);
+    if (hub && result == AuditResult::Invalid)
+        return json_response(request, "409 Conflict", "{\"error\":\"Event cursor requires reset\",\"retained_from\":" +
+                             json_quote(cursor_string(first)) + ",\"retained_to\":" + json_quote(cursor_string(last)) + "}");
+    if (result != AuditResult::Ok)
+        return json_response(request, "503 Service Unavailable", "{\"error\":\"Audit storage unavailable\"}");
+    httpd_resp_set_status(request, "200 OK");
+    httpd_resp_set_type(request, "application/json");
+    if (httpd_resp_sendstr_chunk(request, hub ? "{\"api_version\":1,\"events\":[" : "{\"events\":[") != ESP_OK) return ESP_FAIL;
+    bool comma = false;
+    size_t sent = 0;
+    while (true) {
+        for (const auto& event : page.events) {
+            const auto body = (comma ? std::string(",") : std::string{}) + audit_event_json(event);
+            if (httpd_resp_send_chunk(request, body.data(), body.size()) != ESP_OK) return ESP_FAIL;
+            comma = true;
+            ++sent;
+        }
+        after = page.next_after;
+        if (!page.has_more || sent == limit) break;
+        result = store.read_snapshot(snapshot, after, std::min(limit - sent, kAuditReadPageSize), &page);
+        if (result != AuditResult::Ok) return ESP_FAIL;
+    }
+    const auto suffix = hub ? "],\"next_after\":" + json_quote(cursor_string(after)) +
+        ",\"has_more\":" + (page.has_more ? "true" : "false") + ",\"retained_from\":" + json_quote(cursor_string(first)) +
+        ",\"retained_to\":" + json_quote(cursor_string(last)) + "}" : std::string("]}");
+    if (httpd_resp_send_chunk(request, suffix.data(), suffix.size()) != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(request, nullptr, 0);
+}
+
 esp_err_t auth_response(httpd_req_t* request, AuthResult result)
 {
     switch (result) {
@@ -208,7 +257,14 @@ AdminServer::AdminServer(KeyValueStore& storage, ConfigStore& config, Provisioni
       mqtt_settings_(config_, settings_restart_, std::move(active_mqtt)), mqtt_status_(std::move(mqtt_status)),
 #endif
       auth_(storage), auth_http_(auth_.core(), {kSessionCookie, kMaxHeader, kMaxAdminBody}, auth_observer, this),
-      network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"})
+      network_http_(auth_http_, *this, {kMaxHeader, kMaxAdminBody, "Maintenance mode requires the active FingerGate access point"}),
+      settings_http_({kMaxAdminBody}, this,
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+                     this
+#else
+                     nullptr
+#endif
+                     )
 #if defined(CONFIG_FG_EVENT_TRANSPORT_SSE)
       , sse_transport_(audit_, hub_auth_)
 #endif
@@ -220,6 +276,57 @@ uint32_t AdminServer::reserve(device_network::NetworkOperation operation, const 
                               const std::string& password) { return provisioning_.reserve(operation, credentials, password); }
 void AdminServer::finish_response(uint32_t id, bool sent) { provisioning_.finish_response(id, sent); }
 void AdminServer::report(bool accepted) { publish(AuditType::Network, accepted ? AuditResultCode::Accepted : AuditResultCode::Failed); }
+
+device_web::TimeStatus AdminServer::time_status()
+{
+    std::string server;
+    const StoreResult result = config_.load_ntp_server(&server);
+    const auto snapshot = time_service_.snapshot();
+    return {server, time_service_.available(), static_cast<bool>(snapshot.timestamp_ms), result != StoreResult::Ok && result != StoreResult::NotFound,
+            pending_settings_ == PendingSettings::Time, snapshot.timestamp_ms, {}, snapshot.last_sync_age_ms};
+}
+
+device_web::TimeSaveResult AdminServer::save(const std::string& server)
+{
+    if (settings_restart_.busy()) return device_web::TimeSaveResult::Busy;
+    if (!settings_restart_.reserve()) return device_web::TimeSaveResult::Failed;
+    if (!valid_ntp_server(server)) { settings_restart_.cancel(); return device_web::TimeSaveResult::Invalid; }
+    if (config_.save_ntp_server(server) != StoreResult::Ok) { settings_restart_.cancel(); return device_web::TimeSaveResult::Failed; }
+    pending_settings_ = PendingSettings::Time;
+    settings_restart_.finalize();
+    return device_web::TimeSaveResult::RestartRequired;
+}
+
+void AdminServer::finish_response(bool)
+{
+    if (pending_settings_ == PendingSettings::Time) settings_restart_.response_finished();
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+    if (pending_settings_ == PendingSettings::Mqtt) mqtt_settings_.response_finished();
+#endif
+}
+
+#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
+device_web::MqttStatus AdminServer::mqtt_status()
+{
+    const auto view = redact_mqtt_settings(mqtt_settings_.active_settings());
+    const auto runtime = mqtt_status_ ? mqtt_status_() : MqttRuntimeStatus{};
+    return {view.enabled, view.host, view.port, view.username, view.password_configured, view.topic_prefix, runtime.configured,
+            runtime.connected, runtime.last_error, runtime.reconnect_count, runtime.delivery_errors, runtime.dropped};
+}
+
+device_web::MqttSaveResult AdminServer::save(const device_web::MqttUpdate& update)
+{
+    const MqttSettingsUpdate local{update.enabled, update.host, update.port, update.username, update.password, update.topic_prefix};
+    switch (mqtt_settings_.update(local)) {
+    case MqttSettingsUpdateResult::RestartRequired: pending_settings_ = PendingSettings::Mqtt; return device_web::MqttSaveResult::RestartRequired;
+    case MqttSettingsUpdateResult::Invalid: return device_web::MqttSaveResult::Invalid;
+    case MqttSettingsUpdateResult::Busy: return device_web::MqttSaveResult::Busy;
+    case MqttSettingsUpdateResult::RestartUnavailable:
+    case MqttSettingsUpdateResult::PersistenceFailed: return device_web::MqttSaveResult::Failed;
+    }
+    return device_web::MqttSaveResult::Failed;
+}
+#endif
 
 void AdminServer::auth_observer(void* context, device_web::AuthEvent event, AuthResult result)
 {
@@ -277,8 +384,9 @@ esp_err_t AdminServer::initialize()
     ESP_RETURN_ON_ERROR(httpd_ssl_start(&server_, &config), kLogTag, "TLS server start failed");
     struct Route { const char* uri; httpd_method_t method; };
     for (const Route route : {Route{"/", HTTP_GET}, {"/device/style.css", HTTP_GET}, {"/device/extension.js", HTTP_GET}, {"/api/login", HTTP_POST}, {"/api/session", HTTP_GET},
-                             {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
-                             {"/api/ntp", HTTP_GET}, {"/api/ntp", HTTP_POST},
+                              {"/api/password", HTTP_POST}, {"/api/logout", HTTP_POST}, {"/api/status", HTTP_GET},
+                              {"/api/time", HTTP_GET}, {"/api/time", HTTP_POST},
+                              {"/api/ntp", HTTP_GET}, {"/api/ntp", HTTP_POST},
                             {"/api/wifi", HTTP_POST}, {"/api/acknowledge", HTTP_POST},
                             {"/api/fingerprints", HTTP_GET}, {"/api/enrollment/start", HTTP_POST},
                             {"/api/enrollment/cancel", HTTP_POST}, {"/api/users/rename", HTTP_POST},
@@ -404,6 +512,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         return json_response(request, status, result.body);
     }
     if (path == "/api/ota/upload") return handle_ota_upload(request);
+    if (device_web::SettingsHttp::handles(path)) return settings_http_.handle(request, path);
     std::map<std::string, std::string> fields;
     if (mutation && request->method == HTTP_POST) {
         if (request->content_len <= 0 || request->content_len > kMaxAdminBody) {
@@ -428,11 +537,6 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         if (path == "/api/door-sensor") allowed = {"enabled", "contact"};
         if (path == "/api/gate-pulse") allowed = {"milliseconds"};
         if (path == "/api/ntp") allowed = {"server"};
-#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-        if (path == "/api/mqtt") allowed = {"enabled", "host", "port", "username", "password", "topic_prefix"};
-        if (path == "/api/mqtt" && !valid_mqtt_utf8(body))
-            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
-#endif
         if (!parse_admin_json(header(request, "Content-Type"), body, allowed, &fields)) {
             return json_response(request, "400 Bad Request", "{\"error\":\"Expected a JSON object with known string fields\"}");
         }
@@ -456,18 +560,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
             json_response(request, "503 Service Unavailable", "{\"error\":\"Hub token storage unavailable\"}");
     }
     if (path == "/api/audit") {
-        AuditPage page;
-        if (audit_.store().read_after({}, AuditStore::kRecordCapacity, &page) != AuditResult::Ok)
-            return json_response(request, "503 Service Unavailable", "{\"error\":\"Audit storage unavailable\"}");
-        httpd_resp_set_type(request, "application/json");
-        if (httpd_resp_sendstr_chunk(request, "{\"events\":[") != ESP_OK) return ESP_FAIL;
-        for (size_t index = 0; index < page.events.size(); ++index) {
-            if (index && httpd_resp_sendstr_chunk(request, ",") != ESP_OK) return ESP_FAIL;
-            const auto body = audit_event_rest_json(page.events[index]);
-            if (httpd_resp_send_chunk(request, body.data(), body.size()) != ESP_OK) return ESP_FAIL;
-        }
-        if (httpd_resp_sendstr_chunk(request, "]}") != ESP_OK) return ESP_FAIL;
-        return httpd_resp_send_chunk(request, nullptr, 0);
+        return stream_audit(request, audit_.store(), {}, AuditStore::kRecordCapacity, false);
     }
     if (path == "/api/audit/clear") {
         const bool cleared = audit_.clear();
@@ -480,35 +573,7 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         EventQuery event_query;
         if (!parse_event_query(query, &event_query))
             return json_response(request, "400 Bad Request", "{\"error\":\"Invalid events query\"}");
-        AuditPage page;
-        const AuditResult result = audit_.store().read_after(event_query.after, event_query.limit, &page);
-        AuditPage retained;
-        const AuditResult retained_result = audit_.store().read_after({}, AuditStore::kRecordCapacity, &retained);
-        if (result == AuditResult::Invalid && retained_result == AuditResult::Ok) {
-            const std::string first = retained.events.empty() ? "0:0" :
-                std::to_string(retained.events.front().id.epoch) + ":" + std::to_string(retained.events.front().id.sequence);
-            const std::string last = retained.events.empty() ? "0:0" :
-                std::to_string(retained.events.back().id.epoch) + ":" + std::to_string(retained.events.back().id.sequence);
-            return json_response(request, "409 Conflict", "{\"error\":\"Event cursor requires reset\",\"retained_from\":" +
-                json_quote(first) + ",\"retained_to\":" + json_quote(last) + "}");
-        }
-        if (result != AuditResult::Ok) return json_response(request, "503 Service Unavailable", "{\"error\":\"Audit storage unavailable\"}");
-        if (retained_result != AuditResult::Ok) return json_response(request, "503 Service Unavailable", "{\"error\":\"Audit storage unavailable\"}");
-        std::string body = "{\"api_version\":1,\"events\":[";
-        bool comma = false;
-        for (const auto& event : page.events) {
-            if (comma) body += ',';
-            comma = true;
-            body += audit_event_json(event);
-        }
-        const std::string first = retained.events.empty() ? "0:0" :
-            std::to_string(retained.events.front().id.epoch) + ":" + std::to_string(retained.events.front().id.sequence);
-        const std::string last = retained.events.empty() ? "0:0" :
-            std::to_string(retained.events.back().id.epoch) + ":" + std::to_string(retained.events.back().id.sequence);
-        return json_response(request, "200 OK", body + "],\"next_after\":" +
-            json_quote(std::to_string(page.next_after.epoch) + ":" + std::to_string(page.next_after.sequence)) +
-            ",\"has_more\":" + (page.has_more ? "true" : "false") + ",\"retained_from\":" +
-            json_quote(first) + ",\"retained_to\":" + json_quote(last) + "}");
+        return stream_audit(request, audit_.store(), event_query.after, event_query.limit, true);
     }
     if (path == "/api/v1/gate/open") {
         const std::string& request_id = fields["request_id"];
@@ -597,39 +662,6 @@ esp_err_t AdminServer::handle(httpd_req_t* request)
         settings_restart_.response_finished();
         return response;
     }
-#if defined(CONFIG_FG_EVENT_TRANSPORT_MQTT)
-    if (path == "/api/mqtt" && request->method == HTTP_GET) {
-        const auto view = redact_mqtt_settings(mqtt_settings_.active_settings());
-        const auto status = mqtt_status_ ? mqtt_status_() : MqttRuntimeStatus{};
-        return json_response(request, "200 OK", std::string("{\"enabled\":") + (view.enabled ? "true" : "false") +
-                              ",\"host\":" + json_quote(view.host) + ",\"port\":" + std::to_string(view.port) +
-                              ",\"username\":" + json_quote(view.username) + ",\"password_configured\":" +
-                              (view.password_configured ? "true" : "false") + ",\"topic_prefix\":" + json_quote(view.topic_prefix) +
-                              ",\"configured\":" + (status.configured ? "true" : "false") + ",\"connected\":" +
-                              (status.connected ? "true" : "false") + ",\"last_error\":" + json_quote(status.last_error) +
-                              ",\"reconnect_count\":" + std::to_string(status.reconnect_count) + ",\"delivery_errors\":" +
-                              std::to_string(status.delivery_errors) + ",\"dropped\":" + std::to_string(status.dropped) + "}");
-    }
-    if (path == "/api/mqtt") {
-        uint32_t port = 0;
-        if ((fields["enabled"] != "true" && fields["enabled"] != "false") || !parse_unsigned(fields["port"], UINT16_MAX, &port) || !port)
-            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
-        MqttSettingsUpdate update{fields["enabled"] == "true", fields["host"], static_cast<uint16_t>(port), fields["username"],
-                                  {}, fields["topic_prefix"]};
-        const auto password = fields.find("password");
-        if (password != fields.end()) update.password = password->second;
-        const auto result = mqtt_settings_.update(update);
-        if (result == MqttSettingsUpdateResult::Invalid)
-            return json_response(request, "400 Bad Request", "{\"error\":\"Invalid MQTT settings\"}");
-        if (result == MqttSettingsUpdateResult::Busy)
-            return json_response(request, "409 Conflict", "{\"error\":\"MQTT settings reboot is pending\"}");
-        if (result == MqttSettingsUpdateResult::RestartUnavailable || result == MqttSettingsUpdateResult::PersistenceFailed)
-            return json_response(request, "503 Service Unavailable", "{\"error\":\"MQTT settings unavailable\"}");
-        const esp_err_t response = json_response(request, "202 Accepted", "{\"reboot_required\":true}");
-        mqtt_settings_.response_finished();
-        return response;
-    }
-#endif
     if (path == "/api/fingerprints") return json_response(request, "200 OK", fingerprints_.snapshot_json());
     if (path == "/api/gate-pulse" && request->method == HTTP_GET)
         return json_response(request, "200 OK", fingerprints_.gate_pulse_json());

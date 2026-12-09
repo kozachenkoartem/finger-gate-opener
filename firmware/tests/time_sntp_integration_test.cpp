@@ -1,5 +1,6 @@
 #include "time_service.hpp"
 #include "esp_netif_sntp.h"
+#include "esp_netif.h"
 
 #include <cstdlib>
 #include <sys/time.h>
@@ -20,6 +21,8 @@ extern "C" int __wrap_gettimeofday(timeval* value, void*) noexcept
     return 0;
 }
 bool esp_sntp_enabled() { return false; }
+esp_err_t esp_netif_tcpip_exec(esp_netif_callback_fn fn, void* context) { return fn(context); }
+void esp_netif_sntp_deinit() {}
 esp_err_t esp_netif_sntp_init(const esp_sntp_config_t* config)
 {
     ++starts;
